@@ -268,21 +268,27 @@ class FuelColumn:
         block_area = columns.sum() * core["hex_area"]
         graphite_area = block_area * (1 - void)
         graphite_area[self.fuel] = block_area - coolant_area - self.N_f * pi * fuel["hole"]**2
+        compact_area = self.N_f * pi * fuel["rf"]**2
+        self.block_area = block_area
+        self.compact_fraction = compact_area / block_area
+        self.pore_fraction = (coolant_area + self.N_f * pi * fuel["hole"]**2 - compact_area) / block_area
+        self.exchangeable = np.isin(self.material, ("fuel_block", "graphite_H451"))
         self.V_block = graphite_area * dz
-        self.V_fuel = self.N_f * pi * fuel["rf"]**2 * dz[self.fuel]
+        self.V_fuel = compact_area * dz[self.fuel]
         self.A_axial = block_area - coolant_area
 
 
 class CoreGrid:
     """노심의 축셀과 반경 링을 만들고 전도·복사 셀 쌍을 연결한다."""
 
-    def __init__(self, deck, geometry, props, neighbors):
+    def __init__(self, deck, geometry, props, neighbors, case):
         core = deck.one("core")
         self.fuel = deck.one("fuel")
         self.props = props
         self.dz = abs(np.diff(geometry.core_faces))
         self.n = len(self.dz)
         self.neighbors = neighbors
+        self.effective_block_conduction = case.get("effective_block_conduction", False)
         self.open_bypass_gaps = bool(geometry.bypass_paths)
         self.pitch, self.gap = core["block_pitch"], core["block_gap"]
         self.fuel_ri, self.fuel_ro = core["fuel_ri"], core["fuel_ro"]
@@ -291,6 +297,13 @@ class CoreGrid:
         self.by_label = {column.label: column for column in self.columns}
         self.rings = deck.cards["ring"]
         self.ring_bounds = {name: (r["ri"], r["ro"]) for name, r in self.rings.items()}
+        if "reflector_barrel_gap_m" in case:
+            gap = number(case, "reflector_barrel_gap_m", strict=True)
+            inner, _ = self.ring_bounds["permanent_reflector"]
+            outer = self.ring_bounds["core_barrel"][0] - gap
+            if outer <= inner:
+                raise ValueError("Reflector-to-barrel gap leaves no permanent reflector")
+            self.ring_bounds["permanent_reflector"] = (inner, outer)
         self.slices = {}
         self.names, self.materials, self.mass = [], [], []
         for col in self.columns:
@@ -327,6 +340,24 @@ class CoreGrid:
     def wall_conductance(self, col, temperature):
         return 2 * col.N_c * self.dz / self.web_resistance(temperature)
 
+    def unit_cell_conductivities(self, column, temperature, gas, pressure):
+        """R1 App. IV-4 conductivities of the fuel block before inter-block gaps."""
+        graphite = self.props.conductivity("graphite_H451", temperature)
+        compact = self.props.conductivity("fuel_compact", temperature)
+        pore_gas = gas.conductivity(pressure, temperature)
+        pores, compacts = column.pore_fraction, column.compact_fraction
+        contrast = (pores * (graphite - pore_gas) / (graphite + pore_gas)
+                    + compacts * (graphite - compact) / (graphite + compact))
+        radial = graphite * (1 - contrast) / (1 + contrast)
+        axial = (1 - pores - compacts) * graphite + pores * pore_gas + compacts * compact
+        return radial, axial
+
+    def radial_gap_conductivity(self, block_k, temperature, gas, pressure):
+        """Series resistance of one graphite block and one gas-filled gap."""
+        emissivity = effective_emissivity(EMISSIVITY, EMISSIVITY, 1.)
+        gap_h = gas.conductivity(pressure, temperature) / self.gap + 4 * STEFAN_BOLTZMANN * emissivity * temperature**3
+        return (self.pitch + self.gap) / (self.pitch / block_k + 1 / gap_h)
+
     def add_conduction(self, heat, cells, t, gas, p):
         blocks, block_k = {}, {}
         for col in self.columns:
@@ -335,8 +366,13 @@ class CoreGrid:
             tb, tf = t[bs], t[fs]
             heat.link(fs, bs[col.fuel], self.fuel_block_conductance(col, tf, tb[col.fuel], gas, p))
             k = np.array([self.props.conductivity(m, x) for m, x in zip(col.material, tb)])
+            axial_k_area = k * col.A_axial
+            if self.effective_block_conduction:
+                radial_k, axial_k = self.unit_cell_conductivities(col, tb[col.fuel], gas, p)
+                k[col.fuel] = radial_k
+                axial_k_area[col.fuel] = axial_k * col.block_area
             blocks[col.label], block_k[col.label] = bs, k
-            half = self.dz / (2 * k * col.A_axial)
+            half = self.dz / (2 * axial_k_area)
             heat.link(bs[:-1], bs[1:], 1 / (half[:-1] + half[1:]))
         avg, hot = blocks["average"], blocks["hot"]
         if self.neighbors:
@@ -353,6 +389,15 @@ class CoreGrid:
         ring = {name: cells[self.slices[(name,)]] for name in self.rings}
         k_ring = {name: self.props.conductivity(self.rings[name]["material"], t[cell])
                   for name, cell in ring.items()}
+        k_radial_ring = k_ring.copy()
+        k_radial_average = block_k["average"]
+        if self.effective_block_conduction:
+            exchangeable = self.by_label["average"].exchangeable
+            k_radial_average = k_radial_average.copy()
+            k_radial_average[exchangeable] = self.radial_gap_conductivity(
+                k_radial_average[exchangeable], t[avg[exchangeable]], gas, p)
+            for name in ("inner_reflector", "outer_reflector"):
+                k_radial_ring[name] = self.radial_gap_conductivity(k_ring[name], t[ring[name]], gas, p)
         mid = {name: (lo + hi) / 2 for name, (lo, hi) in self.ring_bounds.items()}
         r_avg = (self.fuel_ri + self.fuel_ro) / 2
 
@@ -360,11 +405,11 @@ class CoreGrid:
             return abs(log(r2 / r1)) / (2 * pi * self.dz * k)
 
         for name, radius in (("inner_reflector", self.fuel_ri), ("outer_reflector", self.fuel_ro)):
-            resistance = shell(mid[name], radius, k_ring[name]) + shell(r_avg, radius, block_k["average"])
+            resistance = shell(mid[name], radius, k_radial_ring[name]) + shell(r_avg, radius, k_radial_average)
             heat.link(ring[name], avg, 1 / resistance)
         a, b = "outer_reflector", "permanent_reflector"
         radius = self.ring_bounds[a][1]
-        heat.link(ring[a], ring[b], 1 / (shell(mid[a], radius, k_ring[a]) + shell(mid[b], radius, k_ring[b])))
+        heat.link(ring[a], ring[b], 1 / (shell(mid[a], radius, k_radial_ring[a]) + shell(mid[b], radius, k_ring[b])))
         a, b = "permanent_reflector", "core_barrel"
         ri, ro = self.ring_bounds[a][1], self.ring_bounds[b][0]
         tm = (t[ring[a]] + t[ring[b]]) / 2
@@ -386,7 +431,7 @@ class Core:
         neighbors = number(case, "hot_neighbors", default=6)
         if int(neighbors) != neighbors or neighbors > 6:
             raise ValueError("hot_neighbors must be an integer from zero to six")
-        self.model = solid = CoreGrid(deck, geometry, properties, int(neighbors))
+        self.model = solid = CoreGrid(deck, geometry, properties, int(neighbors), case)
         self.cells = add_solid(solid.names, solid.mass, solid.materials)
         self.axial = np.asarray(deck.one("core")["axial"], dtype=float)
         self.channel_power = {c["role"]: number(c, "power") for c in deck.cards["channel"].values()}
@@ -431,10 +476,15 @@ class Core:
         barrel_outer = solid.ring_bounds["core_barrel"][1]
         self.barrel_area = 2 * pi * barrel_outer * solid.dz
         self.gap_radius = vessel["gap_ri"]
+        riser = deck.cards["pipe"].get(self.riser_node, {})
+        # Decks without duct dimensions use an annular riser that covers the full barrel.
         self.duct_fraction = 1.0
-        if case.get("barrel_gap", False):
-            riser = deck.cards["pipe"][self.riser_node]
-            self.duct_fraction = min(1.0, riser["ducts"] * riser["width"] / (2 * pi * barrel_outer))
+        if case.get("barrel_gap", True) and ("ducts" in riser or "width" in riser):
+            ducts = number(riser, "ducts", strict=True)
+            width = number(riser, "width", strict=True)
+            if int(ducts) != ducts:
+                raise ValueError("Riser duct count must be an integer")
+            self.duct_fraction = min(1.0, ducts * width / (2 * pi * barrel_outer))
         self.gap_b = (barrel_outer, vessel["gap_ro"])
         rccs = deck.one("rccs")
         self.rccs_boundary_node = node_id(rccs["node"]) if "node" in rccs else None

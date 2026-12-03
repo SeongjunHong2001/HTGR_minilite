@@ -63,8 +63,10 @@ class Signal:
         times, values = np.atleast_1d(fields["t_s"]), np.atleast_1d(fields["values"])
         mode = fields.get("mode", "linear")
         if (times[0] != 0 or len(times) != len(values) or np.any(np.diff(times) <= 0)
-                or not np.all(np.isfinite([times, values])) or mode not in ("linear", "step", "cosine")):
+                or not np.all(np.isfinite([times, values])) or mode not in ("linear", "step", "cosine", "loglog")):
             raise ValueError("Signals require increasing finite times from zero and one value per time")
+        if mode == "loglog" and np.any(values[1:] <= 0):
+            raise ValueError("Log-log signals require positive values at positive times")
         return cls(tuple(times), tuple(values), mode)
 
     def at(self, time, *, start=None):
@@ -78,6 +80,10 @@ class Signal:
             fraction = (time - self.times[i]) / (self.times[i + 1] - self.times[i])
             blend = (1 - cos(pi * fraction)) / 2
             return self.values[i] + blend * (self.values[i + 1] - self.values[i])
+        # The ramp from zero time to the first positive-time point stays linear.
+        if self.mode == "loglog" and len(self.times) > 1 and self.times[1] < time < self.times[-1]:
+            log_value = np.interp(np.log(time), np.log(self.times[1:]), np.log(self.values[1:]))
+            return float(np.exp(log_value))
         return float(np.interp(time, self.times, self.values))
 
 
