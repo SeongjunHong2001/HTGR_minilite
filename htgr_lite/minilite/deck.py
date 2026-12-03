@@ -11,7 +11,7 @@ import numpy as np
 
 DEFAULT_DECK = Path(__file__).resolve().parents[1] / "mhtgr350.inp"
 CARD_TYPES = {
-    "plant", "volume", "pipe", "channel", "stagnant", "junction", "pump", "loss",
+    "plant", "volume", "pipe", "channel", "bypass_path", "stagnant", "junction", "pump", "device", "loss",
     "core", "fuel", "ring", "vessel", "wall", "layer", "sg", "rccs", "scs",
     "release", "signal", "case",
 }

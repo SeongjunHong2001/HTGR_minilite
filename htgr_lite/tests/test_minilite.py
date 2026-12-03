@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -55,9 +56,19 @@ def test_scs_transport_conserves_energy_and_splits_at_events():
     assert sim.events["sg_isolated"] == 10
     assert sim.events["scs_enabled"] == 300
     assert {10, 300, 310, 450} <= {row["time_s"] for row in rows}
+    opening = {row["time_s"]: row["device.420.opening"] for row in rows}
+    assert opening[300] == 0.0
+    assert opening[305] == pytest.approx(1.0)
     assert rows[-1]["sg_W"] == 0
     assert rows[-1]["scs_flow_kg_s"] == 11.7
     assert rows[-1]["scs_W"] > 0
+    assert rows[-1]["scs_W"] == pytest.approx(
+        (rows[-1]["sche.920.outlet.1_K"] - sim.scs_cooler.inlet) * sim.scs_cooler.capacity)
+    assert rows[-1]["sche.920.outlet.1_K"] > rows[-1]["sche.920.outlet.2_K"] > sim.scs_cooler.inlet
+    assert rows[-1]["device.100.speed_ratio"] < 1
+    assert rows[-1]["device.410.outlet_Pa"] == rows[-1]["device.420.inlet_Pa"]
+    assert rows[-1]["device.420.inlet_Pa"] > rows[-1]["device.420.outlet_Pa"]
+    assert rows[-1]["junction.J21.kg_s"] == rows[-1]["junction.J22.kg_s"] == rows[-1]["junction.J23.kg_s"]
     assert abs(sim.balances()["energy_error_J"]) < 1
     assert sim.balances()["cell_mass_error_kg_s"] < 1e-9
 
@@ -124,12 +135,54 @@ def test_card_hydraulic_mesh_connections_and_storage():
         np.testing.assert_allclose(loop.area[cells], fields["A"])
         np.testing.assert_allclose(loop.diameter[cells], fields["D"])
         np.testing.assert_allclose(loop.volume[cells], loop.area[cells] * abs(np.diff(geo.core_faces)))
-    assert ("J19+J01", "350", "110", "primary") in loop.junctions
-    assert ("J21+J22+J23", "400", "130", "scs_back") in loop.junctions
+    connections = {name: (left, right) for name, left, right, _, _ in loop.active_connections}
+    assert {name: connections[name] for name in ("J19", "J01", "J21", "J22", "J23")} == {
+        "J19": ("350", "100"), "J01": ("100", "110"),
+        "J21": ("400", "410"), "J22": ("410", "420"), "J23": ("420", "130"),
+    }
     assert len(sim.sg.cells) == 9
     np.testing.assert_allclose(sim.sg.area, deck.one("sg")["area"])
     assert {"HS-11", "HS-13"} == {wall.name for wall in sim.structures}
     assert len(sim.core.vessel) == 5
+
+
+def test_s2_has_six_independent_bypass_paths_and_cellwise_sg_storage():
+    sim, rows = run("s2", 35)
+    loop = sim.loop
+    paths = tuple(sim.geometry.bypass_paths)
+    assert len(paths) == 6
+    assert all(len(loop.cells[path]) == 17 for path in paths)
+    assert "220" not in loop.cells
+    assert len(loop.names) == 166
+    np.testing.assert_allclose(loop.area[loop.core_cells[2:]].sum(axis=0), sim.geometry.cells["220"]["area"])
+    heat, *_ = sim._assemble(sim.last_step, np.zeros(len(loop.names)), sim._fluid())
+    np.testing.assert_array_less(
+        heat.matrix[loop.cells["220.barrel_gap"], sim.core.barrel], np.zeros(17))
+    row = rows[-1]
+    assert row["primary_flow_kg_s"] == 0
+    assert row["core_flow.200.inlet_kg_s"] < 0
+    assert row["core_flow.220.outer_rods.inlet_kg_s"] > 0
+    assert sim.core_flow.sum() == pytest.approx(0, abs=1e-10)
+    solid_temperature = sim.temperature[sim.solid_cells]
+    caps = sim.solid_storage.secant_capacity(solid_temperature, solid_temperature)
+    np.testing.assert_allclose(caps[sim.sg.water - sim.solid_cells.start], [143.0328 * 2521] * 3 + [946.4961 * 3053] * 6)
+    np.testing.assert_allclose(caps[sim.sg.wall - sim.solid_cells.start], [4786838] + [5462343] * 8)
+    assert sim.balances()["cell_mass_error_kg_s"] < 1e-9
+    assert abs(sim.balances()["energy_error_J"]) < 1
+
+
+def test_feature_matrix_exports_rpv_radial_cells_and_rccs_air(tmp_path: Path):
+    assert main(["feature-matrix", "--end", "0.2", "--output", str(tmp_path)]) == 0
+    path = tmp_path / "feature-matrix"
+    geo = json.loads((path / "geometry.json").read_text(encoding="utf-8"))
+    assert len(geo["vessel_radial_faces_m"]) == 5
+    assert len(geo["vessel_elevations_m"]) == 6
+    temperatures = (path / "temperatures.csv").read_text(encoding="utf-8").splitlines()
+    assert sum(row.startswith("T_K.HS-07.") for row in temperatures) == 20
+    assert any(row.startswith("T_K.HS-07.5.4,") for row in temperatures)
+    final = json.loads((path / "summary.json").read_text(encoding="utf-8"))["final"]
+    assert final["rccs_air_kg_s"] > 0
+    assert final["rccs_air_out_K"] > Deck().one("rccs")["ambient_K"]
 
 
 def test_geometry_change_changes_churchill_and_core_heat_transfer(tmp_path: Path):

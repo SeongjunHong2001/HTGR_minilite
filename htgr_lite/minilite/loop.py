@@ -134,12 +134,13 @@ class Air(Helium):
 class Geometry:
     """체적 카드와 배관 카드의 치수를 루프에서 사용하는 셀 배열로 펼친다."""
 
-    def __init__(self, deck):
+    def __init__(self, deck, *, split_bypass=False):
         self.path = deck.path
         core = deck.one("core")
         self.core_path = tuple(node_id(x) for x in core["open_nodes"])
         self.core_faces = np.asarray(core["z"], dtype=float)
         self.channels = {}
+        self.bypass_paths = {}
         self.cells = {}
         self.stagnant = {}
         self.junctions = {
@@ -167,6 +168,25 @@ class Geometry:
         for name, parent in self.stagnant.items():
             z = float(np.mean(self.cells[parent]["faces"]))
             self.add_cells(name, name, [z, z], 0., 0., [0.], volume=deck.cards["stagnant"][name]["V"])
+        if split_bypass:
+            self.split_bypass(deck)
+        self.core_channels = (self.channels["average"], self.channels["hot"],
+                              *(self.bypass_paths or {self.channels["bypass"]: None}))
+
+    def split_bypass(self, deck):
+        aggregate = self.channels["bypass"]
+        block_boundary = number(deck.cards["channel"][aggregate], "rod_boundary_z")
+        region = (self.cells[aggregate]["z"] <= block_boundary).astype(int)
+        for name, card in deck.cards["bypass_path"].items():
+            path = f"{aggregate}.{name}"
+            area, perimeter = np.asarray([card["A"], card["P"]], dtype=float)
+            if area.shape != (2,) or np.any(area <= 0) or np.any(perimeter <= 0):
+                raise ValueError(f"{path}: expected positive upper and lower area and wetted perimeter")
+            self.add_cells(path, name, self.core_faces, area[region], 4 * area[region] / perimeter[region],
+                           abs(np.diff(self.core_faces)), shape=card.get("shape", "circular"))
+            self.bypass_paths[path] = card
+        if not self.bypass_paths:
+            raise ValueError("split_bypass requires bypass_path cards")
 
     def add_equipment(self, kind, name, card):
         count = number(card, "n", default=1, minimum=1)
@@ -212,12 +232,17 @@ class Geometry:
         return "+".join(names), str(chain[0]["from"]), str(chain[-1]["to"])
 
     def routes(self, closed, include_scs):
-        """Keep original IDs in the output, including the zero-volume devices."""
+        """Build transport edges through the zero-volume devices."""
         groups = self.junction_groups
         for name in groups["primary"]:
             _, left, right = self.collapse(name)
             if closed or (left in self.core_path and right in self.core_path):
-                yield name, left, right, "primary"
+                bypass = self.channels["bypass"]
+                if self.bypass_paths and bypass in (left, right):
+                    for path in self.bypass_paths:
+                        yield f"{name}.{path}", path if left == bypass else left, path if right == bypass else right, "primary"
+                else:
+                    yield name, left, right, "primary"
         if closed:
             yield (*self.collapse(*groups["pump_return"], self.pump_junction), "primary")
         if include_scs:
@@ -238,9 +263,14 @@ class Loop:
         self.rated_flow = number(plant, "flow_kg_s", strict=True)
         self.inlet_temperature = number(plant, "inlet_K", strict=True)
         self.shares = {name: number(card, "share", strict=True) for name, card in deck.cards["channel"].items()}
+        if geometry.bypass_paths:
+            total = self.shares.pop(geometry.channels["bypass"])
+            areas = {path: geometry.cells[path]["area"][0] for path in geometry.bypass_paths}
+            self.shares.update({path: total * area / sum(areas.values()) for path, area in areas.items()})
         self.loss_cards = deck.cards["loss"]
-        self.junctions = list(geometry.routes(closed, include_scs))
-        active = {node for _, a, b, _ in self.junctions for node in (a, b)}
+        routes = list(geometry.routes(closed, include_scs))
+        self.active_connections = []
+        active = {node for _, a, b, _ in routes for node in (a, b)}
         self.cells, self.names, edges = {}, [], []
         columns = ("volume", "area", "diameter", "length", "z")
         data = {key: [] for key in columns}
@@ -262,13 +292,21 @@ class Loop:
             outlets.extend(card["faces"][1:])
             edges.extend((a, b, main, scs, bool(main or name == geometry.scs_node))
                          for a, b in zip(cells[:-1], cells[1:]))
-        for _, left, right, kind in self.junctions:
+        for name, left, right, kind in routes:
             if kind == "primary":
                 fraction = self.shares.get(left, self.shares.get(right, 1.0))
                 scs = fraction if include_scs and self._scs_share(left) and self._scs_share(right) else 0.0
             else:
                 fraction, scs = 0.0, float(kind != "stagnant")
+            edge = len(edges)
             edges.append((self.cells[left][-1], self.cells[right][0], fraction, scs, kind != "scs_back"))
+            if "+" in name:
+                # A zero-volume device passes the same mass flux through its two ports.
+                for junction in name.split("+"):
+                    link = geometry.junctions[junction]
+                    self.active_connections.append((junction, str(link["from"]), str(link["to"]), kind, edge))
+            else:
+                self.active_connections.append((name, left, right, kind, edge))
         for key, values in data.items():
             setattr(self, key, np.asarray(values))
         self.main_share = np.asarray(flow_share)
@@ -284,6 +322,14 @@ class Loop:
         self.outlet = self.cells[geometry.core_path[-1]][-1]
         left, right, self.main_route, self.scs_route, tree_edges = np.asarray(edges).T
         self.left, self.right = left.astype(int), right.astype(int)
+        self.core_cells = np.array([self.cells[node] for node in geometry.core_channels])
+        channel_of = np.full(len(self.names), -1)
+        channel_of[self.core_cells] = np.arange(len(self.core_cells))[:, None]
+        self.core_edge_channel = np.maximum(channel_of[self.left], channel_of[self.right])
+        self.core_edges = self.core_edge_channel >= 0
+        self.core_feed_edges = (self.left == self.upper) & self.core_edges
+        self.core_exit_edges = (self.right == self.outlet) & self.core_edges
+        self.rated_core_flow = self.rated_flow * np.array([self.shares[node] for node in geometry.core_channels])
         self._build_tree(tree_edges)
 
     def _scs_share(self, node):
@@ -318,8 +364,10 @@ class Loop:
             raise ValueError("Disconnected HAMSTER equipment in the minilite domain")
         self.tree = tuple(reversed(tree))
 
-    def faces(self, main, scs, storage, release_node, released):
+    def faces(self, main, scs, storage, release_node, released, core_flow=None):
         flow = self.main_route * main + self.scs_route * scs
+        if core_flow is not None:
+            flow[self.core_edges] = core_flow[self.core_edge_channel[self.core_edges]]
         demand = storage.copy()
         demand[release_node] += released
         for parent, child, edge, sign in self.tree:
@@ -368,13 +416,17 @@ class Loop:
         # Plenums and exits share the adjoining pipe's flow area when a form-loss
         # reference area is unavailable. Their mass and geometry stay separate.
         self.loss_calibration = {}
+        self.loss_sections = {}
         nodes, coeffs = [], []
         for name, segment in self.loss_cards.items():
             j = self.cells.get(node_id(segment["ref"]))
             if j is None:
                 continue
             keys = [node_id(n) for n in np.atleast_1d(segment.get("cells", ())).tolist()]
-            indices = [idx for key in keys if key in self.cells for idx in self.cells[key]]
+            nodes_for_loss = [path for key in keys for path in (
+                self.geometry.bypass_paths if key == self.geometry.channels["bypass"] and self.geometry.bypass_paths
+                else (key,))]
+            indices = [idx for key in nodes_for_loss if key in self.cells for idx in self.cells[key]]
             wall_loss = float(friction[indices].sum())
             target = number(segment, "dp")
             remainder = max(0.0, target - wall_loss)
@@ -382,6 +434,7 @@ class Loop:
             coefficient = remainder * density[ref] / self.rated_flow**2
             nodes.append(ref)
             coeffs.append(coefficient)
+            self.loss_sections[name] = (ref, coefficient)
             self.loss_calibration[name] = dict(target_Pa=target, friction_Pa=wall_loss, form_Pa=remainder)
         self.loss_nodes = np.array(nodes, dtype=int)
         self.loss_coeff = np.asarray(coeffs)
@@ -397,7 +450,18 @@ class Loop:
         junction = self.main_route * z_ends * (density[self.left] + density[self.right]) / 2
         return float(-GRAVITY * (local.sum() + junction.sum()))
 
-    def momentum(self, old, dt, driving_head, density, viscosity, check_valve):
+    def momentum(self, old, dt, driving_head, density, viscosity, check_valve, *, drive=None, valve_drag=0.0):
+        if drive is not None or valve_drag:
+            def residual(flow):
+                pump_head = drive(flow) if drive is not None else 0.0
+                return ((flow - old) * self.inertia / dt - driving_head - pump_head
+                        + sum(self.loss(flow, density, viscosity)) + valve_drag * flow * abs(flow))
+
+            bound = max(self.rated_flow, abs(old))
+            while residual(-bound) > 0 or residual(bound) < 0:
+                bound *= 2
+            flow = brentq(residual, -bound, bound, xtol=1e-10)
+            return max(0.0, flow) if check_valve else flow
         no_loss = old + dt * driving_head / self.inertia
         if no_loss == 0.0 or (check_valve and no_loss < 0):
             return 0.0
@@ -412,6 +476,111 @@ class Loop:
         i = np.flatnonzero(self.diameter > 0)
         result[i] = reynolds(cell_flow[i], self.diameter[i], self.area[i], viscosity[i])
         return result
+
+
+class ParallelCore:
+    """One momentum balance per path and a common plenum pressure difference."""
+
+    def __init__(self, loop, density, viscosity):
+        cells = loop.core_cells
+        self.area, self.diameter, self.length = loop.area[cells], loop.diameter[cells], loop.length[cells]
+        self.dz, self.phi = loop.dz[cells], loop.phi[cells]
+        self.inertance = (self.length / self.area).sum(axis=1)
+        self.roughness = loop.roughness
+        self.rated = loop.rated_core_flow
+        self.cells = cells
+        rho, mu = density[cells], viscosity[cells]
+        gravity = GRAVITY * (rho * self.dz).sum(axis=1)
+        base = self.friction(self.rated, rho, mu) + gravity
+        target = number(loop.loss_cards["core"], "dp") + np.average(gravity, weights=self.rated)
+        self.rated_head = max(target, float(base.max()))
+        self.loss_coeff = (self.rated_head - base) * rho[:, -1] / self.rated**2
+
+    def friction(self, flow, rho, mu):
+        return friction_dp(flow[:, None], rho, mu, self.length, self.diameter, self.area,
+                           roughness=self.roughness, phi_s=self.phi).sum(axis=1)
+
+    def advance(self, old, total, dt, density, viscosity):
+        rho, mu = density[self.cells], viscosity[self.cells]
+        inertia = self.inertance / dt
+        gravity = GRAVITY * (rho * self.dz).sum(axis=1)
+        coeff = self.loss_coeff / rho[:, -1]
+
+        def momentum(flow):
+            return inertia * (flow - old) + self.friction(flow, rho, mu) + coeff * flow * abs(flow) + gravity
+
+        flow = old + (total - old.sum()) * (self.rated / self.rated.sum())
+        for _ in range(50):
+            drop = momentum(flow)
+            residual = np.ptp(drop)
+            if residual <= 1e-6:
+                return flow
+            delta = 1e-5 * np.maximum(1.0, abs(flow))
+            slope = (momentum(flow + delta) - momentum(flow - delta)) / (2 * delta)
+            head = np.average(drop, weights=1 / slope)
+            correction = (head - drop) / slope
+            scale = 1.0
+            while np.ptp(momentum(flow + scale * correction)) >= residual:
+                scale /= 2
+                if scale < 1e-6:
+                    raise FloatingPointError("Core channel momentum solve failed to reduce the residual")
+            flow += scale * correction
+        raise FloatingPointError("Core channel momentum solve did not converge")
+
+
+class Valve:
+    def __init__(self, card):
+        self.area = number(card, "A", strict=True)
+        self.open_loss = number(card, "K_open")
+        self.throttle_loss = number(card, "K_throttle", strict=True)
+        self.leakage = number(card, "leak", strict=True)
+        self.open_time = number(card, "open_s", strict=True)
+        self.close_time = number(card, "close_s", strict=True)
+        self.crack = number(card, "crack_Pa", default=0.0)
+        self.full_open = number(card, "full_Pa", default=500.0, minimum=self.crack, strict=True)
+        if self.leakage > 1.0:
+            raise ValueError("Valve leakage area fraction must be no greater than one")
+
+    def target(self, head):
+        x = np.clip((head - self.crack) / (self.full_open - self.crack), 0.0, 1.0)
+        return float(x * x * (3 - 2 * x))
+
+    def advance(self, old, target, dt):
+        return float(old + np.clip(target - old, -dt / self.close_time, dt / self.open_time))
+
+    def resistance(self, opening, density):
+        area_fraction = self.leakage + (1 - self.leakage) * opening
+        k = self.open_loss + self.throttle_loss * (1 / area_fraction**2 - 1)
+        return k / (2 * density * self.area**2)
+
+
+class Circulator:
+    """Homologous main pump head and rotor coastdown about the rated point."""
+
+    def __init__(self, card, flow, power):
+        self.omega = number(card, "omega_rad_s", strict=True)
+        self.inertia = number(card, "rotor_J", strict=True)
+        self.c0, self.c1, self.c2 = card["head_curve"]
+        self.b0, self.b1, self.b2 = card["torque_curve"]
+        if (not np.isfinite([self.c0, self.c1, self.c2, self.b0, self.b1, self.b2]).all()
+                or self.c2 < 0 or self.c0 + self.c1 <= self.c2):
+            raise ValueError("Invalid circulator head or torque curve")
+        self.flow, self.power = flow, power
+
+    def head(self, flow, speed, rho_ratio, rated_head):
+        q = flow / self.flow
+        return rated_head * rho_ratio * (self.c0 * speed**2 + self.c1 * speed * q - self.c2 * q * abs(q))
+
+    def torque(self, flow, speed, rho_ratio):
+        q = max(flow / self.flow, 0.0)
+        return max(0.0, rho_ratio * self.power / self.omega *
+                   (self.b0 * speed**2 + self.b1 * speed * q + self.b2 * q**2))
+
+    def coastdown(self, old, flow, rho_ratio, dt):
+        def residual(speed):
+            return speed - old + dt * self.torque(flow, speed, rho_ratio) / (self.inertia * self.omega)
+
+        return brentq(residual, 0.0, old, xtol=1e-11) if old > 0 and residual(0.0) < 0 else 0.0
 
 
 def blowdown(mass, pressure_per_kg, gas, temperature, area, back_pressure, dt):

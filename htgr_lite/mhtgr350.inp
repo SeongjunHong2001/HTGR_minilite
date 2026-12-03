@@ -19,7 +19,14 @@ volume    350                       label=mc_inlet_mlsv V=2.6 A=1.039 z=8.2:8.2
 * 원본 노심 17셀. 평균·고온 유로의 기둥 수는 표준:RSC 순서다.
 channel   200                       role=average A=1.3308:1.3308:1.3308:1.3308:1.3308:1.3308:1.3308:1.3308:1.3308:1.3308:1.3308:1.3308:1.3308:1.4222:1.4164:1.375:1.3739 D=0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.068:0.067:0.116 share=0.8761921784514192 power=0.98484848 columns=53:12
 channel   210                       role=hot A=0.02096:0.02096:0.02096:0.02096:0.02096:0.02096:0.02096:0.02096:0.02096:0.02096:0.02096:0.02096:0.02096:0.022335:0.02179:0.021154:0.021137 D=0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.068:0.067:0.116 share=0.013807821548580828 power=0.01515152 columns=1:0
-channel   220                       role=bypass A=0.5118:0.5118:0.5118:0.5118:0.5118:0.5118:0.5118:0.5118:0.5118:0.5118:0.5118:0.5118:0.5118:0.2833:0.2833:0.2833:0.2833 D=0.00818:0.00818:0.00818:0.00818:0.00818:0.00818:0.00818:0.00818:0.00818:0.00818:0.00818:0.00818:0.00818:0.00466:0.00466:0.00466:0.00466 share=0.11 power=0.0 shape=parallel_plates block_share=0.015
+channel   220                       role=bypass A=0.5118:0.5118:0.5118:0.5118:0.5118:0.5118:0.5118:0.5118:0.5118:0.5118:0.5118:0.5118:0.5118:0.2833:0.2833:0.2833:0.2833 D=0.00818:0.00818:0.00818:0.00818:0.00818:0.00818:0.00818:0.00818:0.00818:0.00818:0.00818:0.00818:0.00818:0.00466:0.00466:0.00466:0.00466 share=0.11 power=0.0 shape=parallel_plates block_share=0.015 rod_boundary_z=3.9181
+* S2의 노드 220 세분. 각 카드의 A와 P는 상부:하부 유로 면적과 젖은 둘레이다.
+bypass_path fuel_gap                A=0.08231779141104294:0.08231779141104294 P=82.31779141104295:82.31779141104295 shape=parallel_plates wall=fuel
+bypass_path inner_gap               A=0.02369754601226994:0.02369754601226994 P=23.69754601226994:23.69754601226994 shape=parallel_plates wall=inner_reflector
+bypass_path outer_gap               A=0.09728466257668712:0.09728466257668712 P=97.28466257668713:97.28466257668713 shape=parallel_plates wall=outer_reflector
+bypass_path inner_rods              A=0.04864:0.00294 P=1.9152:0.4712 wall=inner_reflector
+bypass_path outer_rods              A=0.19456:0.01176 P=7.6608:1.8848 wall=outer_reflector
+bypass_path barrel_gap              A=0.0653:0.0653 P=37.34:37.34 shape=parallel_plates wall=barrel_gap
 pipe      310                       label=fsh n=1 A=6.6622 D=0.05766 z=-1.47:-4.16
 pipe      320                       label=ees n=8 A=6.6622 D=0.05766 z=-4.16:-5.1425:-6.125:-7.1075:-8.09:-9.0725:-10.055:-11.0375:-12.02
 
@@ -29,7 +36,10 @@ stagnant  uptps_upper_space         V=22.9 vol=150
 pipe      400                       label=sche_shell n=2 A=1.64 D=0.025 L=4.0 z0=0.73535 dz=-4.0
 
 * 접합부. 순환기 100번과 SCS 410·420번은 체적 없는 장치이다.
-pump      J01                       from=100 to=110 heat_W=3100000 tau=4
+pump      J01                       from=100 to=110 heat_W=3100000 tau=4 omega_rad_s=649.26 rotor_J=95 head_curve=1.45:0.10:0.55 torque_curve=0.40:1.20:-0.60
+device    350                       kind=check A=1.039 K_open=0 K_throttle=2.044063431952663 leak=0.05337605126836238 crack_Pa=0 full_Pa=500 open_s=5 close_s=5
+device    410                       kind=circulator flow_kg_s=11.6 heat_W=149000
+device    420                       kind=isolation A=0.40 K_open=0.8 K_throttle=0.8 leak=0.00894427190999916 open_s=5 close_s=5
 junction  J02                       from=110 to=120
 junction  J03                       from=120 to=130
 junction  J04                       from=130 to=140
@@ -74,7 +84,7 @@ ring      outer_reflector           ri=1.743 ro=2.413 material=graphite_H451 sha
 ring      permanent_reflector       ri=2.413 ro=2.97 material=graphite_2020 share=0.03
 ring      core_barrel               ri=2.973 ro=3.049 material=alloy_800H share=0
 vessel    HS-07                     ri=3.275 ro=3.405 gap_ri=3.201 gap_ro=3.275
-rccs      cavity                    ambient_W_K=16000 ambient_K=294.15 fixed_K=303.15 radius=4.633 emissivity=0.8 panel_J_K=46268398.26839827
+rccs      cavity                    ambient_K=294.15 fixed_K=303.15 radius=4.633 emissivity=0.8 panel_J_K=46268398.26839827 chimney_H=39.51 air_A=2.291 air_D=0.0707 air_L=19.2 air_K=9.83 panel_A=2491
 wall      HS-09_floor               shape=slab inner=230 outer=130 h_inner=140.0 h_outer=100.0 A=27.77
 layer     HS-09_floor.1             wall=HS-09_floor material=ceramic_tile L=0.05 n=2
 layer     HS-09_floor.2             wall=HS-09_floor material=alloy_800H L=0.05 n=2
@@ -91,8 +101,8 @@ wall      HS-13                     shape=cylinder inner=340 ri=2.0075 L=20.7
 layer     HS-13.1                   wall=HS-13 material=pressure_vessel L=0.0826 n=3
 
 * 열제거와 파단. EES의 Alloy 800H 및 잔류수 열용량은 등가값이다.
-sg        primary                   nodes=310:320 inlet=300 area=396.883:452.89:452.89:452.89:452.89:452.89:452.89:452.89:452.89 tube_D=0.022225 tube_wall=0.003302 water_order=8:7:6:5:4:3:2:1:0 water_length=18.532:18.532:18.532:18.532:18.532:18.532:18.532:18.532:16.241 ees_material=alloy_800H water_J_K=18418649.1 sink_K=466.15 outlet_K=528.15 initial_U_W_m2K=421.5 flow_floor=0.02 flow_exponent=0.63
-scs       cooler                    node=400 tubes=43 tube_D=0.0222 tube_length=46.3 water_K=316.15 water_kg_s=29.2 water_cp=4180.0 effectiveness=0.8
+sg        primary                   nodes=310:320 inlet=300 area=396.883:452.89:452.89:452.89:452.89:452.89:452.89:452.89:452.89 tube_D=0.022225 tube_wall=0.003302 water_order=8:7:6:5:4:3:2:1:0 water_length=18.532:18.532:18.532:18.532:18.532:18.532:18.532:18.532:16.241 ees_material=alloy_800H water_J_K=18418649.1 sink_K=466.15 outlet_K=528.15 initial_U_W_m2K=421.5 flow_floor=0.02 flow_exponent=0.63 wall_J_K=4786838:5462343:5462343:5462343:5462343:5462343:5462343:5462343:5462343 retained_mass_kg=143.0328:143.0328:143.0328:946.4961:946.4961:946.4961:946.4961:946.4961:946.4961 retained_cv=2521:2521:2521:3053:3053:3053:3053:3053:3053
+scs       cooler                    node=400 tubes=43 tube_D=0.0222 tube_length=46.3 water_K=316.15 water_kg_s=29.2 water_cp=4180.0 UA_W_K=87810.34222097919 he_flow_kg_s=11.6 flow_exponent=0.60
 release   primary                   node=110 cd=0.8 back_Pa=100000 open_Pa=7180000 close_Pa=6100000 rated_kg_s=11.3 ref_K=528.15 relief_back_Pa=101325
 
 * 출력과 유량은 정격 대비 비율, 압력·방출 면적·SCS는 절대값.
@@ -123,14 +133,14 @@ case s1-20s extends=s1 description="S1 20초 유량 감소" flow=flow20
 case s1-core extends=s1 description="S1 노심 단독 30초" domain=core pressure_Pa=6390000 fixed_rccs=true
 case s1-core-20s extends=s1-core description="S1 노심 단독 20초" flow=flow20
 case s1-inertia domain=loop description="순환기 트립과 저유량 스크램" end_s=300 grid_s=0:30 dt_s=0.05:0.5 trip_s=1 check_valve=true scram_below_kg_s=125 scram_delay_s=0.5 shutdown=shutdown fixed_rccs=true
-case s1b domain=loop description="S1b 증기발생기 격리와 정지냉각 기동" end_s=600 grid_s=0:30:300 dt_s=0.1:0.5:1 trip_s=0 check_valve=true scram_s=0 shutdown=shutdown isolate_s=10 scs_start_s=300 scs=scs-ramp
-case s2 extends=s1 description="S2 가압 전도냉각" end_s=360000 grid_s=0:60:600:3600:36000 dt_s=0.1:1:10:60:120 scram_s=57 shutdown=shutdown-pcc isolate_s=0 pressure_Pa=6390000 relief=true heads=upper duct_wall=false sg_vessel=false barrel_gap=true
+case s1b domain=loop description="S1b 증기발생기 격리와 정지냉각 기동" end_s=600 grid_s=0:30:300 dt_s=0.1:0.5:1 trip_s=0 check_valve=true scram_s=0 shutdown=shutdown isolate_s=10 scs_start_s=300 scs=scs-ramp sg_retained_profile=true
+case s2 extends=s1 description="S2 가압 전도냉각" end_s=360000 grid_s=0:60:600:3600:36000 dt_s=0.1:1:10:60:120 scram_s=57 shutdown=shutdown-pcc isolate_s=0 pressure_Pa=6390000 relief=true heads=upper duct_wall=false sg_vessel=false barrel_gap=true split_bypass=true parallel_core=true sg_retained_profile=true
 case s2-20s extends=s2 description="S2 20초 유량 감소" flow=flow20 end_s=540000
 case s2-delayed extends=s2 description="S2 지연 스크램" scram_s=300 end_s=540000
 case s2-fixed-rccs extends=s2 description="S2 고정 경계 RCCS 비교" fixed_rccs=true
 case s2-pressure extends=s2 description="S2 노심 단독 5 MPa 비교" domain=core isolate_s=-1 relief=false pressure=pressure-pcc fixed_rccs=true
 case s2-natural domain=loop description="가압 자연순환 검산" end_s=430 grid_s=0:30 dt_s=0.1:0.5 trip_s=1 scram_s=1 shutdown=shutdown fixed_rccs=true
-case s3 extends=s2 description="S3 감압 전도냉각" end_s=540000 grid_s=0:1:30:120:600:3600:36000 dt_s=0.025:0.1:0.5:2:10:60:120 pressure_Pa=6337300 relief=false flow=flow20 break=break-dcc scram_s=20 shutdown=shutdown fixed_rccs=true fixed_sg=true heads=both solid_mode=temperature_fluence h451_fluence=3e25 g2020_fluence=2e23 barrel_gap=false
+case s3 extends=s2 description="S3 감압 전도냉각" end_s=540000 grid_s=0:1:30:120:600:3600:36000 dt_s=0.025:0.1:0.5:2:10:60:120 pressure_Pa=6337300 relief=false flow=flow20 break=break-dcc scram_s=20 shutdown=shutdown fixed_rccs=true fixed_sg=true heads=both solid_mode=temperature_fluence h451_fluence=3e25 g2020_fluence=2e23 barrel_gap=false split_bypass=false sg_retained_profile=false
 case s3-air extends=s3 description="S3 감압 후 건조공기 치환" air_below_Pa=101000
 case s3-pressure extends=s1-core-20s description="S3 노심 단독 지정 감압" end_s=360000 grid_s=0:30:120:600:3600 dt_s=0.1:0.5:2:10:60 pressure=pressure-dcc scram_s=30 heads=both solid_mode=temperature_fluence h451_fluence=3e25 g2020_fluence=2e23
 case power-step extends=s0-loop description="출력 계단 입력" power=power-step end_s=600 dt_s=0.5
@@ -142,3 +152,4 @@ case power-change extends=power-linear description="10~15초 지정 총출력 �
 case valve-cycle extends=s0-loop description="정지냉각 분기 개폐" end_s=260 dt_s=0.5 scs_start_s=5 scs_stop_s=190 scs=scs-cycle
 case scs-start extends=s1b description="과도 검산용 정지냉각 기동" trip_s=1 scram_s=2 isolate_s=-1 scs_start_s=301 scs=scs-start fixed_rccs=true
 case break-transient extends=s1-inertia description="하부 플레넘 파단 초기 응답" break=break-transient break_node=230 break_cd=0.6 break_back_Pa=101325 scram_below_kg_s=0 scram_s=2
+case feature-matrix extends=s0-loop description="다절점 압력용기와 RCCS-1 무외란 20초" end_s=20 fixed_rccs=false heads=both rpv_radial_nodes=4 parallel_core=true sg_retained_profile=true solid_mode=temperature_fluence h451_fluence=3e25 g2020_fluence=1e23
