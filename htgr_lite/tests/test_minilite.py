@@ -174,25 +174,41 @@ def test_card_hydraulic_mesh_connections_and_storage():
     }
     assert len(sim.sg.cells) == 9
     np.testing.assert_allclose(sim.sg.area, deck.one("sg")["area"])
-    assert {"HS-11", "HS-13"} == {wall.name for wall in sim.structures}
+    assert {"HS-11", "HS-13", "HS-07_upper", "HS-07_lower"} == {wall.name for wall in sim.structures}
     assert len(sim.core.vessel) == 5
+
+
+def test_rpv_side_wall_radiates_over_the_r1_vessel_height():
+    sim = Simulation(case="s0")
+    core = sim.core
+    sections = [part for part in sim.structures if part.rpv]
+    assert {part.name for part in sections} == {"HS-07_upper", "HS-07_lower"}
+    # R1 Table I.10: the side wall from z 0 to the RPV top at 1745.63 cm faces the RCCS.
+    height = core.vessel_dz.sum() + sum(part.axial_length * len(part.inner) for part in sections)
+    area = core.radiative_area.sum() + sum(part.area_out * len(part.inner) for part in sections)
+    assert height == pytest.approx(17.4563)
+    assert area == pytest.approx(2 * np.pi * 3.408 * 17.4563, rel=1e-9)
+    assert all(part.emissivity == core.rccs_eps for part in sections)
+    assert all(set(part.cells.ravel()) <= set(sim.rpv_cells) for part in sections)
+    assert sim.record["vessel_K"] == np.max(sim.temperature[sim.rpv_cells])
 
 
 def test_default_closed_loop_matches_the_steady_nodal_diagram(tmp_path: Path):
     sim = Simulation(case="s0-loop")
     assert len(sim.loop.names) == 79
-    assert len(sim.state_names) == 223
+    assert len(sim.state_names) == 229
     assert sim.stagnant_comparison_volume == pytest.approx(42.5)
-    assert sim.record["inventory_kg"] == pytest.approx(2304.182, abs=0.01)
+    assert sim.record["inventory_kg"] == pytest.approx(2304.615, abs=0.01)
     assert sim.record["comparison_stagnant_kg"] == pytest.approx(243.6276, abs=0.01)
     assert sim.record["pressure.230.Pa"] == pytest.approx(6337300.0)
-    assert sim.record["pressure.150.Pa"] == pytest.approx(6372004.8243, abs=1.0)
-    assert sim.record["device.100.inlet_Pa"] == pytest.approx(6288651.587, abs=1.0)
-    assert sim.record["device.100.outlet_Pa"] == pytest.approx(6380577.574, abs=1.0)
-    assert sim.record["core_flow.210.inlet_kg_s"] == pytest.approx(2.1440674, abs=1e-5)
-    assert sim.record["fuel_center_K"] == pytest.approx(1119.2198, abs=0.01)
+    assert sim.record["pressure.150.Pa"] == pytest.approx(6371988.1169, abs=1.0)
+    assert sim.record["device.100.inlet_Pa"] == pytest.approx(6288658.374, abs=1.0)
+    assert sim.record["device.100.outlet_Pa"] == pytest.approx(6380560.382, abs=1.0)
+    assert sim.record["core_flow.210.inlet_kg_s"] == pytest.approx(2.1440583, abs=1e-5)
+    assert sim.record["fuel_center_K"] == pytest.approx(1118.9399, abs=0.01)
     assert sim.core.vessel_grid.shape == (5, 1)
-    assert {part.name: part.cells.shape for part in sim.structures} == {"HS-11": (2, 4), "HS-13": (3, 3)}
+    assert {part.name: part.cells.shape for part in sim.structures} == {
+        "HS-11": (2, 4), "HS-13": (3, 3), "HS-07_upper": (1, 3), "HS-07_lower": (1, 3)}
     state, storage = sim._fluid(), np.zeros(len(sim.loop.names))
     heat, *_ = sim._assemble(sim.last_step, storage, state)
     for part in sim.structures:
@@ -272,9 +288,9 @@ def test_geometry_change_changes_churchill_and_core_heat_transfer(tmp_path: Path
         pytest.fail("Average channel card 200 not found")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     changed = Simulation(Deck(path), "s0")
-    assert base.record["primary_friction_Pa"] == pytest.approx(18679.88, abs=0.1)
-    assert changed.record["primary_friction_Pa"] == pytest.approx(20920.23, abs=0.1)
-    assert changed.rates["core_average_UA_W_K"] == pytest.approx(6401242., abs=10.)
+    assert base.record["primary_friction_Pa"] == pytest.approx(18671.88, abs=0.1)
+    assert changed.record["primary_friction_Pa"] == pytest.approx(20911.23, abs=0.1)
+    assert changed.rates["core_average_UA_W_K"] == pytest.approx(6400807., abs=10.)
 
 
 def test_coolant_and_solid_properties_are_used_in_a_timestep():

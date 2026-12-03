@@ -451,7 +451,9 @@ class Core:
                 self.panel_ua = number(rccs, "ambient_W_K", strict=True)
         self.radiative_area = 2 * pi * self.ro * self.vessel_dz
         self.rccs_eps = effective_emissivity(EMISSIVITY, rccs["emissivity"], self.ro / rccs["radius"])
-        self.cavity_conduction = 2 * pi * CAVITY_AIR_K * self.vessel_dz / log(rccs["radius"] / self.ro)
+        # Stagnant cavity air across the RPV-RCCS gap, per metre of side wall.
+        self.cavity_per_length = 2 * pi * CAVITY_AIR_K / log(rccs["radius"] / self.ro)
+        self.cavity_conduction = self.cavity_per_length * self.vessel_dz
 
     def add_heat(self, heat, old, power, state, flow, gas, pressure):
         solid = self.model
@@ -709,6 +711,17 @@ class Structure:
         self.h_outer = card.get("h_outer")
         self.radiates = card.get("radiation") == "rccs"
         self.emissivity = card.get("emissivity", 0.0)
+        # A section of the RPV side wall beyond the riser span faces the RCCS
+        # like HS-07: same outer radius, effective emissivity and cavity air.
+        self.rpv = bool(card.get("rpv", False))
+        self.cavity = 0.0
+        if self.rpv:
+            if (card["shape"] != "cylinder" or not self.radiates or self.outer is not None
+                    or "emissivity" in card or not np.isclose(faces[-1], core.ro)):
+                raise ValueError(f"{name}: an RPV section is a cylinder radiating to the RCCS "
+                                 f"with the vessel outer radius {core.ro:g} m")
+            self.emissivity = core.rccs_eps
+            self.cavity = core.cavity_per_length * self.axial_length
 
     def add_heat(self, heat, old, state, flow):
         cells, core = self.cells, self.core
@@ -730,7 +743,7 @@ class Structure:
         elif self.radiates:
             sink = core.fixed_sink if core.fixed else old[core.panel]
             ts = t[:, -1]
-            ua = STEFAN_BOLTZMANN * self.emissivity * self.area_out * (ts + sink) * (ts**2 + sink**2)
+            ua = STEFAN_BOLTZMANN * self.emissivity * self.area_out * (ts + sink) * (ts**2 + sink**2) + self.cavity
             ua = 1 / (ro[:, -1] + 1 / ua)
             if core.fixed:
                 heat.sink(cells[:, -1], ua, sink, "rccs")
@@ -752,6 +765,8 @@ def structures(deck, loop, core, case, add_solid):
         names.append("HS-10")
     if heads == "both":
         names.extend(("HS-09_floor", "HS-09_lower_head"))
+    # The RPV side wall is part of every case, like HS-07.
+    names.extend(name for name, card in deck.cards["wall"].items() if card.get("rpv"))
 
     for name in names:
         card = deck.cards["wall"][name]
