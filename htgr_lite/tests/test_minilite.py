@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from pathlib import Path
 import shutil
 import subprocess
@@ -144,6 +145,44 @@ def test_card_hydraulic_mesh_connections_and_storage():
     np.testing.assert_allclose(sim.sg.area, deck.one("sg")["area"])
     assert {"HS-11", "HS-13"} == {wall.name for wall in sim.structures}
     assert len(sim.core.vessel) == 5
+
+
+def test_default_closed_loop_matches_the_steady_nodal_diagram(tmp_path: Path):
+    sim = Simulation(case="s0-loop")
+    assert len(sim.loop.names) == 79
+    assert len(sim.state_names) == 223
+    assert sim.stagnant_comparison_volume == pytest.approx(42.5)
+    assert sim.record["inventory_kg"] == pytest.approx(2304.182, abs=0.01)
+    assert sim.record["comparison_stagnant_kg"] == pytest.approx(243.6276, abs=0.01)
+    assert sim.record["pressure.230.Pa"] == pytest.approx(6337300.0)
+    assert sim.record["pressure.150.Pa"] == pytest.approx(6372004.8243, abs=1.0)
+    assert sim.record["device.100.inlet_Pa"] == pytest.approx(6288651.587, abs=1.0)
+    assert sim.record["device.100.outlet_Pa"] == pytest.approx(6380577.574, abs=1.0)
+    assert sim.record["core_flow.210.inlet_kg_s"] == pytest.approx(2.1440674, abs=1e-5)
+    assert sim.record["fuel_center_K"] == pytest.approx(1119.2198, abs=0.01)
+    assert sim.core.vessel_grid.shape == (5, 1)
+    assert {part.name: part.cells.shape for part in sim.structures} == {"HS-11": (2, 4), "HS-13": (3, 3)}
+    state, storage = sim._fluid(), np.zeros(len(sim.loop.names))
+    heat, *_ = sim._assemble(sim.last_step, storage, state)
+    for part in sim.structures:
+        assert np.all(heat.matrix[part.cells[:-1], part.cells[1:]] < 0)
+    assert sim.sg.sink == 466.15
+    assert sim.sg.wall.size == sim.sg.water.size == 0
+    pulse = sim.temperature.copy()
+    pulse[sim.sg.cells] += 10.0
+    assert heat.removals(pulse)["sg"] - heat.removals(sim.temperature)["sg"] == pytest.approx(
+        10 * sim.sg.overall_u * sim.sg.area.sum())
+    isolated, *_ = sim._assemble(replace(sim.last_step, isolated=True), storage, state)
+    assert isolated.removals(pulse).get("sg", 0.0) == 0.0
+
+    assert main(["--end", "0.1", "--output", str(tmp_path)]) == 0
+    path = tmp_path / "s0-loop"
+    geo = json.loads((path / "geometry.json").read_text(encoding="utf-8"))
+    assert geo["pressure_reference_node"] == "230"
+    assert geo["sg_model"] == "SG-0"
+    assert geo["rccs_boundary_node"] == "930"
+    assert geo["rccs_fixed_boundary_K"] == 303.15
+    assert geo["comparison_stagnant_volumes_m3"] == {"barrel_rpv_gap": 19.6, "uptps_upper_space": 22.9}
 
 
 def test_s2_has_six_independent_bypass_paths_and_cellwise_sg_storage():

@@ -33,15 +33,23 @@ def write_geometry(file, sim):
         active_connections=[dict(id=name, upstream=a, downstream=b, model=kind)
                             for name, a, b, kind, _ in loop.active_connections],
         active_devices=devices, core_flow_paths=list(geo.core_channels),
+        pressure_reference_node=sim.nodal_pressure.reference if sim.nodal_pressure else None,
+        comparison_stagnant_volumes_m3={name: float(geo.cells[name]["volume"].sum())
+                                        for name in geo.stagnant if name not in loop.cells},
         core_fuel_volume_m3={col.label: col.V_fuel.tolist() for col in solid_geometry.columns},
         core_block_volume_m3={col.label: col.V_block.tolist() for col in solid_geometry.columns},
         core_reflector_radii_m=solid_geometry.ring_bounds,
         vessel_radii_m=[sim.core.ri, sim.core.ro], vessel_elevations_m=sim.core.vessel_faces.tolist(),
         vessel_radial_faces_m=sim.core.vessel_radial_faces.tolist(),
+        rccs_boundary_node=sim.core.rccs_boundary_node,
+        rccs_fixed_boundary_K=sim.core.fixed_sink if sim.core.fixed else None,
         sg_area_m2=sim.sg.area.tolist() if sim.sg else None,
+        sg_model=sim.sg.model if sim.sg else None,
+        sg_sink_temperature_K=sim.sg.sink if sim.sg else None,
         sg_wall_heat_capacity_J_K=state_capacity[sim.sg.wall - first_solid].tolist() if sim.sg else None,
         sg_secondary_heat_capacity_J_K=state_capacity[sim.sg.water - first_solid].tolist() if sim.sg else None,
         active_heat_structures=[part.name for part in sim.structures],
+        heat_structure_grid={part.name: list(part.cells.shape) for part in sim.structures},
         design_loss_calibration=loop.loss_calibration, rated_head_Pa=sim.rated_head,
     )
     json.dump(data, file, ensure_ascii=False, indent=2, allow_nan=False)
@@ -98,7 +106,7 @@ def write_results(path, sim, initial, rows):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("case", nargs="?", default="s0")
+    parser.add_argument("case", nargs="?", default="s0-loop")
     parser.add_argument("--deck", type=Path, default=DEFAULT_DECK)
     parser.add_argument("--list", action="store_true", help="list valid case names")
     parser.add_argument("--inspect", action="store_true", help="show active equipment and rated conditions")
@@ -121,6 +129,16 @@ def main(argv=None):
             print(f"Gas cells: {len(sim.loop.names)}, solid/secondary cells: {len(sim.solid_materials)}")
             axial, radial = sim.core.vessel_grid.shape
             print(f"RPV wall: {axial} axial x {radial} radial cells")
+            for part in sim.structures:
+                axial, radial = part.cells.shape
+                print(f"{part.name}: {axial} axial x {radial} radial cells")
+            if sim.sg:
+                print(f"SG model: {sim.sg.model}, secondary boundary {sim.sg.sink:g} K")
+            if sim.core.fixed:
+                node = f" {sim.core.rccs_boundary_node}" if sim.core.rccs_boundary_node else ""
+                print(f"RCCS-0 boundary{node} at {sim.core.fixed_sink:g} K")
+            if sim.nodal_pressure:
+                print(f"System pressure reference: {sim.nodal_pressure.reference}")
             print("Active junctions:", " ".join(name for name, _, _, _, _ in sim.loop.active_connections))
             print(f"Rated flow: {sim.flow:g} kg/s, pressure: {sim.pressure:g} Pa")
             return 0
