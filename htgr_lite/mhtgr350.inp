@@ -2,7 +2,7 @@
 * 형상과 정격값은 HAMSTER의 geometry.yaml 및 operation.yaml에서 옮긴 값이다.
 * V는 체적 장치의 부피이다. 배관은 A×L, 노심과 SG는 A×셀 길이로 체적을 구한다.
 * z는 셀 경계 고도, 균일 배관의 z0와 dz는 입구 고도와 전체 고도차이다.
-plant     rated                     power_W=350000000 pressure_Pa=6337300 flow_kg_s=157.1 inlet_K=532.15 core_inlet_node=150 stagnant_K=532.15 roughness_m=0.0
+plant     rated                     power_W=350000000 pressure_Pa=6337300 flow_kg_s=157.1 inlet_K=532.15 core_inlet_node=150 pressure_ref_node=230 stagnant_K=532.15 roughness_m=0.0
 
 volume    110                       label=mc_discharge_plenum V=46.25 z=8.2:1.58
 pipe      120                       label=cold_annulus n=2 A=1.122 D=0.454 L=5.52 z0=1.58 dz=0 V_ref=6.193
@@ -40,23 +40,23 @@ pump      J01                       from=100 to=110 heat_W=3100000 tau=4 omega_r
 device    350                       kind=check A=1.039 K_open=0 K_throttle=2.044063431952663 leak=0.05337605126836238 crack_Pa=0 full_Pa=500 open_s=5 close_s=5
 device    410                       kind=circulator flow_kg_s=11.6 heat_W=149000
 device    420                       kind=isolation A=0.40 K_open=0.8 K_throttle=0.8 leak=0.00894427190999916 open_s=5 close_s=5
-junction  J02                       from=110 to=120
+junction  J02                       from=110 to=120 K_form=-0.067738
 junction  J03                       from=120 to=130
 junction  J04                       from=130 to=140
-junction  J05                       from=140 to=150
-junction  J06                       from=150 to=200
-junction  J07                       from=150 to=210
+junction  J05                       from=140 to=150 K_form=1.653521
+junction  J06                       from=150 to=200 K_form=14.811113
+junction  J07                       from=150 to=210 K_form=14.811113
 junction  J08                       from=150 to=220
 junction  J09                       from=200 to=230
 junction  J10                       from=210 to=230
 junction  J11                       from=220 to=230
-junction  J12                       from=230 to=240
-junction  J13                       from=240 to=300
-junction  J14                       from=300 to=310
+junction  J12                       from=230 to=240 K_form=4.529361
+junction  J13                       from=240 to=300 K_form=0.484297
+junction  J14                       from=300 to=310 K_form=26.053925
 junction  J15                       from=310 to=320
-junction  J16                       from=320 to=330
-junction  J17                       from=330 to=340
-junction  J18                       from=340 to=350
+junction  J16                       from=320 to=330 K_form=409.195162
+junction  J17                       from=330 to=340 K_form=9.383296
+junction  J18                       from=340 to=350 K_form=4.225278
 junction  J19                       from=350 to=100 route=pump_return
 junction  J20                       from=230 to=400 route=scs_in
 junction  J21                       from=400 to=410 route=scs_back
@@ -65,7 +65,8 @@ junction  J23                       from=420 to=130 route=scs_back
 junction  J90                       from=900 to=500 route=secondary
 junction  J91                       from=500 to=910 route=secondary
 
-* PSID 정격 구간 압력손실 [Pa]. 원래 사용한 등가 손실 기준 셀(ref).
+* 접합부 K_form은 HAMSTER config/calibration/s0_pressure_loss_K.yaml 기준이다.
+* 아래 PSID 정격 구간 압력손실 [Pa] 카드는 등가 루프 운동량에 사용한다.
 loss      mc_outlet_to_core_inlet   ref=120 dp=3400 cells=120:130
 loss      riser                     ref=140 dp=4800 cells=140
 loss      core                      ref=200 dp=34500 cells=200:210:220
@@ -84,7 +85,7 @@ ring      outer_reflector           ri=1.743 ro=2.413 material=graphite_H451 sha
 ring      permanent_reflector       ri=2.413 ro=2.97 material=graphite_2020 share=0.03
 ring      core_barrel               ri=2.973 ro=3.049 material=alloy_800H share=0
 vessel    HS-07                     ri=3.275 ro=3.405 gap_ri=3.201 gap_ro=3.275
-rccs      cavity                    ambient_K=294.15 fixed_K=303.15 radius=4.633 emissivity=0.8 panel_J_K=46268398.26839827 chimney_H=39.51 air_A=2.291 air_D=0.0707 air_L=19.2 air_K=9.83 panel_A=2491
+rccs      cavity                    node=930 ambient_K=294.15 fixed_K=303.15 radius=4.633 emissivity=0.8 panel_J_K=46268398.26839827 chimney_H=39.51 air_A=2.291 air_D=0.0707 air_L=19.2 air_K=9.83 panel_A=2491
 wall      HS-09_floor               shape=slab inner=230 outer=130 h_inner=140.0 h_outer=100.0 A=27.77
 layer     HS-09_floor.1             wall=HS-09_floor material=ceramic_tile L=0.05 n=2
 layer     HS-09_floor.2             wall=HS-09_floor material=alloy_800H L=0.05 n=2
@@ -127,7 +128,7 @@ signal flow-linear t_s=0:400:420:600 values=1:1:0.9:0.9
 
 * grid_s별 고정 dt_s를 지정한다. 사건·표의 경계점은 계산 시간이 정확히 밟는다.
 case s0 domain=core description="Ex2b 노심 정상과 10초 유지" end_s=10 dt_s=0.05 pressure_Pa=6390000 fixed_rccs=true hot_neighbors=0
-case s0-loop domain=loop description="정격 폐루프와 10초 유지" end_s=10 dt_s=0.05 fixed_rccs=true hot_neighbors=0
+case s0-loop domain=loop description="정격 폐루프 노달도와 10초 유지" end_s=10 dt_s=0.05 fixed_rccs=true hot_neighbors=0 sg_model=SG-0 stagnant_volumes=comparison_only nodal_pressure=true
 case s1 domain=loop description="S1 강제유량 상실" end_s=3600 grid_s=0:30:120 dt_s=0.1:0.5:5 flow=flow30 scram_s=0 shutdown=shutdown
 case s1-20s extends=s1 description="S1 20초 유량 감소" flow=flow20
 case s1-core extends=s1 description="S1 노심 단독 30초" domain=core pressure_Pa=6390000 fixed_rccs=true
@@ -149,7 +150,7 @@ case flow-linear extends=s0-loop description="지정 유량 이력" flow=flow-li
 case power-80 extends=power-linear description="코사인 램프로 정격 출력의 80% 도달" power=power-80
 case power-50 extends=power-linear description="코사인 램프로 정격 출력의 50% 도달" power=power-50
 case power-change extends=power-linear description="10~15초 지정 총출력 감소" power=power-change end_s=300
-case valve-cycle extends=s0-loop description="정지냉각 분기 개폐" end_s=260 dt_s=0.5 scs_start_s=5 scs_stop_s=190 scs=scs-cycle
+case valve-cycle extends=s0-loop description="정지냉각 분기 개폐" end_s=260 dt_s=0.5 scs_start_s=5 scs_stop_s=190 scs=scs-cycle stagnant_volumes=state nodal_pressure=false
 case scs-start extends=s1b description="과도 검산용 정지냉각 기동" trip_s=1 scram_s=2 isolate_s=-1 scs_start_s=301 scs=scs-start fixed_rccs=true
 case break-transient extends=s1-inertia description="하부 플레넘 파단 초기 응답" break=break-transient break_node=230 break_cd=0.6 break_back_Pa=101325 scram_below_kg_s=0 scram_s=2
-case feature-matrix extends=s0-loop description="다절점 압력용기와 RCCS-1 무외란 20초" end_s=20 fixed_rccs=false heads=both rpv_radial_nodes=4 parallel_core=true sg_retained_profile=true solid_mode=temperature_fluence h451_fluence=3e25 g2020_fluence=1e23
+case feature-matrix extends=s0-loop description="다절점 압력용기와 RCCS-1 무외란 20초" end_s=20 fixed_rccs=false heads=both rpv_radial_nodes=4 parallel_core=true sg_model=SG-R sg_retained_profile=true stagnant_volumes=state nodal_pressure=false solid_mode=temperature_fluence h451_fluence=3e25 g2020_fluence=1e23

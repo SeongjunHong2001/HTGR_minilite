@@ -231,7 +231,7 @@ class Geometry:
             raise ValueError(f"Noncontiguous junctions {names}")
         return "+".join(names), str(chain[0]["from"]), str(chain[-1]["to"])
 
-    def routes(self, closed, include_scs):
+    def routes(self, closed, include_scs, include_stagnant):
         """Build transport edges through the zero-volume devices."""
         groups = self.junction_groups
         for name in groups["primary"]:
@@ -250,13 +250,14 @@ class Geometry:
                 if not groups[route]:
                     raise ValueError(f"Missing SCS junctions for {route}")
                 yield (*self.collapse(*groups[route]), route)
-        for node, parent in self.stagnant.items():
-            if closed or parent in self.core_path:
-                yield node, parent, node, "stagnant"
+        if include_stagnant:
+            for node, parent in self.stagnant.items():
+                if closed or parent in self.core_path:
+                    yield node, parent, node, "stagnant"
 
 
 class Loop:
-    def __init__(self, deck, geometry, closed, include_scs):
+    def __init__(self, deck, geometry, closed, include_scs, *, include_stagnant=True):
         self.closed = closed
         self.geometry = geometry
         plant = deck.one("plant")
@@ -268,7 +269,7 @@ class Loop:
             areas = {path: geometry.cells[path]["area"][0] for path in geometry.bypass_paths}
             self.shares.update({path: total * area / sum(areas.values()) for path, area in areas.items()})
         self.loss_cards = deck.cards["loss"]
-        routes = list(geometry.routes(closed, include_scs))
+        routes = list(geometry.routes(closed, include_scs, include_stagnant))
         self.active_connections = []
         active = {node for _, a, b, _ in routes for node in (a, b)}
         self.cells, self.names, edges = {}, [], []
@@ -347,12 +348,15 @@ class Loop:
             main[self.outlet] -= 1
         if not np.allclose(main, 0, atol=1e-12) or not np.allclose(self.balance(self.scs_route), 0, atol=1e-12):
             raise ValueError("Junction flow shares do not balance at all cells")
+        self.tree = tuple(reversed(self.spanning_tree(self.outlet, tree_edges)))
+
+    def spanning_tree(self, root, tree_edges):
         links = [[] for _ in self.names]
         for edge, (left, right) in enumerate(zip(self.left, self.right)):
             if tree_edges[edge]:
                 links[left].append((right, edge, 1))
                 links[right].append((left, edge, -1))
-        seen, queue, tree = {self.outlet}, deque([self.outlet]), []
+        seen, queue, tree = {root}, deque([root]), []
         while queue:
             parent = queue.popleft()
             for child, edge, sign in links[parent]:
@@ -362,7 +366,7 @@ class Loop:
                     tree.append((parent, child, edge, sign))
         if len(seen) != len(self.names):
             raise ValueError("Disconnected HAMSTER equipment in the minilite domain")
-        self.tree = tuple(reversed(tree))
+        return tree
 
     def faces(self, main, scs, storage, release_node, released, core_flow=None):
         flow = self.main_route * main + self.scs_route * scs
@@ -476,6 +480,99 @@ class Loop:
         i = np.flatnonzero(self.diameter > 0)
         result[i] = reynolds(cell_flow[i], self.diameter[i], self.area[i], viscosity[i])
         return result
+
+
+class NodalPressure:
+    """Recover the prescribed-flow primary loop's local pressures from face momentum."""
+
+    def __init__(self, deck, loop):
+        self.loop = loop
+        self.reference = node_id(deck.one("plant")["pressure_ref_node"])
+        reference_cell, = loop.cells[self.reference]
+        if loop.diameter[reference_cell] > 0:
+            raise ValueError("The nodal pressure reference must be a plenum")
+        self.reference_cell = reference_cell
+        self.ends = ends = np.stack((loop.left, loop.right))
+        self.pipe = loop.diameter[ends] > 0
+        self.area = np.where(self.pipe, loop.area[ends], 1.0)
+        self.diameter = np.where(self.pipe, loop.diameter[ends], 1.0)
+        self.length = np.where(self.pipe, loop.length[ends] / 2, 0.0)
+        self.phi = loop.phi[ends]
+        self.dz = np.stack((loop.z_out[loop.left] - loop.z[loop.left],
+                            loop.z[loop.right] - loop.z_in[loop.right]))
+        self.epsilon = np.maximum(loop.rated_flow * loop.main_route * 1e-4, 1e-6)
+
+        self.inlet_face = ~self.pipe[0] & self.pipe[1]
+        self.outlet_face = self.pipe[0] & ~self.pipe[1]
+        self.internal_face = self.pipe[0] & self.pipe[1]
+        self.k_forward = 0.5 * self.inlet_face + self.outlet_face
+        self.k_reverse = self.inlet_face + 0.5 * self.outlet_face
+        connections = {name: edge for name, _, _, _, edge in loop.active_connections}
+        for name, card in deck.cards["junction"].items():
+            if name in connections:
+                edge = connections[name]
+                extra = float(card.get("K_form", 0.0))
+                self.k_forward[edge] += extra
+                self.k_reverse[edge] += extra
+        if not np.all(np.isfinite(self.k_forward)) or np.any(self.k_forward < 0) or np.any(self.k_reverse < 0):
+            raise ValueError("Nodal junction loss coefficients must be finite and nonnegative")
+
+        self.pump_edge = connections[loop.geometry.pump_junction]
+        self.core_paths = tuple(np.flatnonzero(loop.core_edge_channel == i) for i in range(len(loop.core_cells)))
+        hot_exit, = np.flatnonzero(loop.core_exit_edges & (loop.core_edge_channel == 1))
+        bypass_exit, = np.flatnonzero(loop.core_exit_edges & (loop.core_edge_channel == 2))
+        self.bypass_fraction = loop.shares[loop.geometry.channels["bypass"]]
+        tree_edges = loop.main_route > 0
+        tree_edges[[self.pump_edge, hot_exit, bypass_exit]] = False
+        self.tree = loop.spanning_tree(reference_cell, tree_edges)
+
+    def terms(self, edges, flow, density, viscosity):
+        rho = density[self.ends[:, edges]]
+        mu = viscosity[self.ends[:, edges]]
+        a = self.area[:, edges]
+        m = np.asarray(flow, dtype=float)
+        dynamic = 0.5 * m**2 / (rho * a**2)
+        acc = self.inlet_face[edges] * dynamic[1] - self.outlet_face[edges] * dynamic[0]
+        mean_area = (a[0] + a[1]) / 2
+        mean_density = (rho[0] + rho[1]) / 2
+        acc += self.internal_face[edges] * (
+            (m / mean_area)**2 * (1 / rho[1] - 1 / rho[0])
+            + 0.5 * m**2 / mean_density * (1 / a[1]**2 - 1 / a[0]**2))
+        eps = self.epsilon[edges]
+        direction = (1 + np.tanh(m / eps)) / 2
+        k = direction * self.k_forward[edges] + (1 - direction) * self.k_reverse[edges]
+        form = k * 0.5 * m * np.hypot(m, eps) / np.where(self.pipe[1, edges], rho[1] * a[1]**2, rho[0] * a[0]**2)
+        friction = friction_dp(m, rho, mu, self.length[:, edges], self.diameter[:, edges], a,
+                               roughness=self.loop.roughness, phi_s=self.phi[:, edges]).sum(axis=0)
+        gravity = GRAVITY * (rho * self.dz[:, edges]).sum(axis=0)
+        return friction, form, gravity, acc
+
+    def channel_flow(self, flow, density, viscosity):
+        """Solve the two heated paths at equal plenum drop while fixing the Type-I bypass share."""
+        bypass = flow * self.bypass_fraction
+        heated = flow - bypass
+        average_edges, hot_edges, _ = self.core_paths
+
+        def difference(hot_flow):
+            mean_drop = np.sum(self.terms(average_edges, heated - hot_flow, density, viscosity))
+            hot_drop = np.sum(self.terms(hot_edges, hot_flow, density, viscosity))
+            return mean_drop - hot_drop
+
+        extent = max(abs(flow), self.loop.rated_flow)
+        hot = brentq(difference, min(0.0, heated) - extent, max(0.0, heated) + extent, xtol=1e-10)
+        return np.array([heated - hot, hot, bypass])
+
+    def pressures(self, p_ref, faces, density, viscosity):
+        loop = self.loop
+        drop = np.sum(self.terms(np.arange(len(loop.left)), faces, density, viscosity), axis=0)
+        pressure = np.empty(len(loop.names))
+        pressure[self.reference_cell] = p_ref
+        for parent, child, edge, sign in self.tree:
+            pressure[child] = pressure[parent] - sign * drop[edge]
+        a, b = self.ends[:, self.pump_edge]
+        inlet = pressure[a] + density[a] * GRAVITY * (loop.z[a] - loop.z_out[a])
+        outlet = pressure[b] + density[b] * GRAVITY * (loop.z[b] - loop.z_in[b])
+        return pressure, float(inlet), float(outlet)
 
 
 class ParallelCore:

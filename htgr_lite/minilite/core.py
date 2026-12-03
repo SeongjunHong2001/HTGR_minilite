@@ -437,6 +437,7 @@ class Core:
             self.duct_fraction = min(1.0, riser["ducts"] * riser["width"] / (2 * pi * barrel_outer))
         self.gap_b = (barrel_outer, vessel["gap_ro"])
         rccs = deck.one("rccs")
+        self.rccs_boundary_node = node_id(rccs["node"]) if "node" in rccs else None
         self.ambient = number(rccs, "ambient_K", strict=True)
         self.fixed_sink = number(rccs, "fixed_K", strict=True)
         self.fixed = case.get("fixed_rccs", False)
@@ -553,13 +554,27 @@ class Core:
 
 
 class SteamGenerator:
-    def __init__(self, card, loop, props, add_solid, *, retained_profile=False):
+    def __init__(self, card, loop, props, add_solid, *, model="SG-R", retained_profile=False):
         self.cells = np.concatenate([loop.cells[node_id(node)] for node in card["nodes"]])
         self.inlet = loop.cells[node_id(card["inlet"])][-1]
         self.area = np.asarray(card["area"], dtype=float)
+        if (self.area.shape != self.cells.shape or not np.all(np.isfinite(self.area))
+                or np.any(self.area <= 0)):
+            raise ValueError("SG requires one positive heat-transfer area per helium cell")
+        self.model = model
+        self.sink = number(card, "sink_K", strict=True)
+        self.target = number(card, "outlet_K", minimum=self.sink, strict=True)
+        self.overall_u = number(card, "initial_U_W_m2K", strict=True)
+        if self.model == "SG-0":
+            if retained_profile:
+                raise ValueError("SG-0 uses a fixed-temperature secondary boundary")
+            self.wall = self.water = np.empty(0, dtype=int)
+            return
+        if self.model != "SG-R":
+            raise ValueError(f"Unknown steam generator model {model!r}")
         outer = number(card, "tube_D", strict=True) / 2
         inner = outer - number(card, "tube_wall", strict=True)
-        if inner <= 0 or self.area.size != len(self.cells) or np.any(self.area <= 0):
+        if inner <= 0:
             raise ValueError("Invalid SG tube geometry")
         # The source has no EES alloy data. Apply the deck's indicated substitute.
         alloy = card["ees_material"]
@@ -583,9 +598,6 @@ class SteamGenerator:
             capacity = retained * water_weights / water_weights.sum()
         self.water = add_solid([f"500.{i + 1}" for i in range(len(self.cells))], np.zeros(len(self.cells)), "",
                                constant_capacity=capacity)
-        self.sink = number(card, "sink_K", strict=True)
-        self.target = number(card, "outlet_K", minimum=self.sink, strict=True)
-        self.overall_u = number(card, "initial_U_W_m2K", strict=True)
         self.flow_floor = number(card, "flow_floor")
         self.flow_exponent = number(card, "flow_exponent", strict=True)
         if self.flow_floor > 1:
@@ -606,6 +618,10 @@ class SteamGenerator:
                       0.0, (ratio - 1) / min(weights))
 
     def add_heat(self, heat, flow_ratio, isolated, fixed_sg):
+        if self.model == "SG-0":
+            if not isolated:
+                heat.sink(self.cells, self.overall_u * self.area, self.sink, "sg")
+            return
         factor = self.flow_floor + (1 - self.flow_floor) * flow_ratio ** self.flow_exponent
         ua = 3 * self.overall_u * self.area
         if not (isolated and fixed_sg):
@@ -672,12 +688,15 @@ class Structure:
         inside = card.get("ri", 0.0)
         faces = np.r_[inside, inside + np.cumsum(width)]
         center = (faces[:-1] + faces[1:]) / 2
+        self.axial_area = None
         if card["shape"] == "cylinder":
             length = card["L"] / n
             self.half_in = np.log(center / faces[:-1]) / (2 * pi * length)
             self.half_out = np.log(faces[1:] / center) / (2 * pi * length)
             self.area_in, self.area_out = 2 * pi * length * faces[[0, -1]]
-            volume = pi * np.diff(faces**2) * length
+            self.axial_area = pi * np.diff(faces**2)
+            self.axial_length = length
+            volume = self.axial_area * length
         else:
             self.area_in = self.area_out = card["A"] / n
             self.half_in = self.half_out = np.asarray(width) / (2 * self.area_in)
@@ -698,6 +717,9 @@ class Structure:
                                         for j, mat in enumerate(self.material)])
         ri, ro = self.half_in / conductivity, self.half_out / conductivity
         heat.link(cells[:, :-1], cells[:, 1:], 1 / (ro[:, :-1] + ri[:, 1:]))
+        if self.axial_area is not None:
+            half = self.axial_length / (2 * conductivity * self.axial_area)
+            heat.link(cells[:-1], cells[1:], 1 / (half[:-1] + half[1:]))
         h = self.h_inner if self.h_inner is not None else core.convection.coefficient(
             state, flow, self.inner, t[:, 0])
         heat.link(self.inner, cells[:, 0], 1 / (ri[:, 0] + 1 / (h * self.area_in)))
