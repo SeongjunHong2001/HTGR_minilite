@@ -1,0 +1,188 @@
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
+from htgr_lite.__main__ import main
+from htgr_lite.minilite.deck import DEFAULT_DECK, Deck
+from htgr_lite.minilite.sim import Simulation
+
+
+def run(case, end, dt=None, deck=None):
+    sim = Simulation(deck or Deck(), case)
+    return sim, list(sim.run(end, dt))
+
+
+@pytest.mark.parametrize("case", ["s0", "s0-loop"])
+def test_rated_hold_and_energy_balance(case):
+    sim, rows = run(case, 10)
+    start, final = rows[0], rows[-1]
+    assert start["core_outlet_K"] == pytest.approx(960.15, abs=2.0)
+    assert final["core_outlet_K"] == pytest.approx(start["core_outlet_K"], abs=1e-5)
+    assert final["pressure_Pa"] == pytest.approx(start["pressure_Pa"], abs=0.1)
+    assert sim.balances()["step_energy_error_fraction"] < 1e-8
+
+
+def test_buoyancy_supports_flow_with_zero_pump_head():
+    sim = Simulation(Deck(), "s2-natural")
+    state = sim._fluid()
+    loop = sim.loop
+    density, viscosity = state["rho"], state["mu"]
+    buoyancy = loop.buoyancy(density)
+    assert buoyancy != 0
+    natural = loop.momentum(0., 1e9, buoyancy, density, viscosity, False)
+    assert sum(loop.loss(natural, density, viscosity)) == pytest.approx(buoyancy, rel=1e-5)
+    assert loop.momentum(natural, 1.0, buoyancy, density, viscosity, False) == pytest.approx(natural)
+    assert loop.momentum(0., 1e9, -buoyancy, density, viscosity, False) == pytest.approx(-natural)
+
+
+def test_power_step_does_not_act_in_the_interval_before_the_boundary():
+    sim, rows = run("power-step", 512, 3)
+    power = {row["time_s"]: row["power_W"] for row in rows}
+    assert power[400] == 350e6
+    assert power[403] == 280e6
+    assert power[500] == 280e6
+    assert power[503] == pytest.approx(245e6)
+    assert rows[-1]["fuel_center_K"] < rows[0]["fuel_center_K"]
+    assert abs(sim.balances()["energy_error_J"]) < 1
+
+
+def test_scs_transport_conserves_energy_and_splits_at_events():
+    sim, rows = run("s1b", 480, 1.3)
+    assert sim.events["sg_isolated"] == 10
+    assert sim.events["scs_enabled"] == 300
+    assert {10, 300, 310, 450} <= {row["time_s"] for row in rows}
+    assert rows[-1]["sg_W"] == 0
+    assert rows[-1]["scs_flow_kg_s"] == 11.7
+    assert rows[-1]["scs_W"] > 0
+    assert abs(sim.balances()["energy_error_J"]) < 1
+    assert sim.balances()["cell_mass_error_kg_s"] < 1e-9
+
+
+def test_smaller_time_steps_reduce_difference_in_pcc_response():
+    coarse, medium, fine = [run("s2", 90, dt)[1][-1]["pressure_Pa"] for dt in (0.2, 0.1, 0.05)]
+    assert abs(medium - fine) < abs(coarse - medium)
+
+
+def test_blowdown_and_replacement_have_separate_mass_energy_ledgers():
+    sim, rows = run("s3-air", 650)
+    switch_time = sim.events["air_replacement"]
+    switch = next(row for row in rows if row["time_s"] == switch_time)
+    assert switch["gas"] == "air"
+    assert switch["pressure_Pa"] <= 101000
+    assert rows[-1]["vent_kg_s"] == 0
+    assert rows[-1]["vented_kg"] > 0
+    assert sim.balances()["replacement_mass_kg"] > 0
+    assert abs(sim.balances()["mass_error_kg"]) < 1e-8
+    assert abs(sim.balances()["energy_error_J"]) < 1
+
+
+def test_relief_valve_reseats_at_the_lower_threshold():
+    deck = Deck()
+    deck.cards["case"]["s0-loop"]["relief"] = True
+    initial_pressure = Simulation(deck, "s0-loop").initial_pressure
+    release = deck.one("release")
+    release["open_Pa"] = initial_pressure - 1000
+    release["close_Pa"] = initial_pressure - 10000
+    sim, rows = run("s0-loop", 10, deck=deck)
+    assert sim.events["relief_opened"][0] == 0
+    assert sim.events["relief_closed"][0] > 0
+    assert not rows[-1]["relief_open"]
+    assert rows[-1]["vented_kg"] > 0
+    assert abs(sim.balances()["mass_error_kg"]) < 1e-8
+
+
+def test_open_core_keeps_the_prescribed_pressure_after_flow_stops():
+    _, rows = run("s3-pressure", 40)
+    assert rows[-1]["primary_flow_kg_s"] == 0
+    assert rows[-1]["pressure_Pa"] == pytest.approx(100000, abs=0.01)
+
+
+def test_cli_writes_history_summary_and_cell_temperatures(tmp_path: Path):
+    assert main(["s0", "--end", "0.2", "--output", str(tmp_path)]) == 0
+    path = tmp_path / "s0"
+    assert {file.name for file in path.iterdir()} == {
+        "history.csv", "summary.json", "temperatures.csv", "geometry.json", "properties.csv"}
+    assert "T_K.200.17" in (path / "temperatures.csv").read_text(encoding="utf-8")
+
+
+def test_card_hydraulic_mesh_connections_and_storage():
+    deck = Deck()
+    sim = Simulation(deck, "s1b")
+    geo, loop = sim.geometry, sim.loop
+    assert loop.volume[loop.cells["150"]] == pytest.approx([92.5])
+    assert loop.volume[loop.cells["barrel_rpv_gap"]] == pytest.approx([19.6])
+    assert loop.volume[loop.cells["uptps_upper_space"]] == pytest.approx([22.9])
+    assert loop.volume[loop.cells["400"]].sum() == pytest.approx(1.64 * 4)
+    for node in geo.channels.values():
+        cells = loop.cells[node]
+        fields = deck.cards["channel"][node]
+        assert len(cells) == 17
+        np.testing.assert_allclose(loop.area[cells], fields["A"])
+        np.testing.assert_allclose(loop.diameter[cells], fields["D"])
+        np.testing.assert_allclose(loop.volume[cells], loop.area[cells] * abs(np.diff(geo.core_faces)))
+    assert ("J19+J01", "350", "110", "primary") in loop.junctions
+    assert ("J21+J22+J23", "400", "130", "scs_back") in loop.junctions
+    assert len(sim.sg.cells) == 9
+    np.testing.assert_allclose(sim.sg.area, deck.one("sg")["area"])
+    assert {"HS-11", "HS-13"} == {wall.name for wall in sim.structures}
+    assert len(sim.core.vessel) == 5
+
+
+def test_geometry_change_changes_churchill_and_core_heat_transfer(tmp_path: Path):
+    deck = Deck()
+    base = Simulation(deck, "s0")
+    diameters = deck.cards["channel"]["200"]["D"]
+    path = tmp_path / "edited.inp"
+    lines = deck.path.read_text(encoding="utf-8").splitlines()
+    for i, line in enumerate(lines):
+        if line.split()[:2] == ["channel", "200"]:
+            fields = line.split()
+            index = next(i for i, field in enumerate(fields) if field.startswith("D="))
+            fields[index] = "D=" + ":".join(str(.9 * d) for d in diameters)
+            lines[i] = " ".join(fields)
+            break
+    else:
+        pytest.fail("Average channel card 200 not found")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    changed = Simulation(Deck(path), "s0")
+    assert base.record["primary_friction_Pa"] == pytest.approx(18679.88, abs=0.1)
+    assert changed.record["primary_friction_Pa"] == pytest.approx(20920.23, abs=0.1)
+    assert changed.rates["core_average_UA_W_K"] == pytest.approx(6401242., abs=10.)
+
+
+def test_coolant_and_solid_properties_are_used_in_a_timestep():
+    sim, rows = run("s3", 1.0)
+    assert sim.solid_properties.mode == "temperature_fluence"
+    assert sim.solid_properties.conductivity("graphite_H451", 600) != pytest.approx(
+        sim.solid_properties.conductivity("graphite_H451", 1100))
+    first, last = rows[0], rows[-1]
+    assert first["cp_core_inlet_J_kgK"] == 5195
+    assert last["mu_core_inlet_Pa_s"] != pytest.approx(first["mu_core_inlet_Pa_s"], rel=1e-6, abs=0)
+    assert last["k_core_inlet_W_mK"] != pytest.approx(first["k_core_inlet_W_mK"])
+    assert last["core_average_UA_W_K"] != pytest.approx(first["core_average_UA_W_K"])
+    assert last["primary_friction_Pa"] != pytest.approx(first["primary_friction_Pa"])
+
+
+def test_card_deck_and_existing_minilite_files_run_without_the_repository(tmp_path: Path):
+    source = DEFAULT_DECK.parent
+    target = tmp_path / "htgr_lite"
+    expected = {"__init__.py", "deck.py", "loop.py", "core.py", "sim.py"}
+    assert {path.name for path in (source / "minilite").glob("*.py")} == expected
+    (target / "minilite").mkdir(parents=True)
+    for name in expected:
+        shutil.copy2(source / "minilite" / name, target / "minilite" / name)
+    for name in ("__init__.py", "__main__.py", "mhtgr350.inp"):
+        shutil.copy2(source / name, target / name)
+    check = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from htgr_lite.__main__ import main
+assert main(['s3', '--end', '0.2']) == 0
+assert not {'config', 'models', 'physics', 'solvers', 'yaml'} & sys.modules.keys()
+"""
+    subprocess.run([sys.executable, "-E", "-c", check, str(tmp_path)], cwd=tmp_path, check=True)
+    assert (target / "outputs" / "s3" / "summary.json").is_file()
