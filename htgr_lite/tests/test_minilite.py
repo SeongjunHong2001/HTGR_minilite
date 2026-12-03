@@ -168,6 +168,26 @@ def test_relief_valve_stops_venting_at_the_closing_pressure_for_any_step():
     assert vented[1] == pytest.approx(vented[0], rel=0.02)
 
 
+def test_relief_opens_at_pressure_threshold_inside_a_step():
+    deck = Deck()
+    deck.cards["case"]["s0-loop"].update(relief=True, isolate_s=0)
+    release = deck.one("release")
+    release.update(open_Pa=6340000, close_Pa=6000000)
+    sim, rows = run("s0-loop", 1, dt=1, deck=deck)
+    opened = sim.events["relief_opened"][0]
+    assert 0 < opened < 1
+    event = next(row for row in rows if row["time_s"] == opened)
+    assert event["pressure_Pa"] == pytest.approx(release["open_Pa"], abs=0.1)
+    assert event["vented_kg"] == 0
+    assert rows[-1]["vented_kg"] > 0
+
+    direct_step = Simulation(deck, "s0-loop")
+    direct_step.step(1)
+    assert direct_step.t == 1
+    assert direct_step.vented == pytest.approx(sim.vented)
+    assert abs(direct_step.balances()["mass_error_kg"]) < 1e-8
+
+
 def test_cell_masses_follow_one_system_pressure():
     sim, _ = run("s1", 30)
     gas = sim.temperature[sim.gas_cells]

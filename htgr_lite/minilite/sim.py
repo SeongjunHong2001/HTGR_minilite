@@ -12,6 +12,9 @@ from .deck import DEFAULT_DECK, Deck, grid, node_id, number
 from .loop import Air, Circulator, Geometry, GRAVITY, Helium, Loop, NodalPressure, ParallelCore, Valve, blowdown, friction_dp
 
 
+RELIEF_OPEN_MAX_STEP_S = 0.5
+
+
 @dataclass(frozen=True)
 class Step:
     flow: float
@@ -477,41 +480,43 @@ class Simulation:
             other *= multiplier
         raise FloatingPointError(f"Open-core pressure balance failed at t={self.t + dt:g} s")
 
-    def _relief_reseat(self, end):
-        """Shorten an open-relief step so it ends where the valve recloses.
+    def _step_solution(self, end, pressure_factor):
+        dt = end - self.t
+        step = self._step_inputs(end, dt, pressure_factor)
+        if self.closed:
+            return step, *self._temperature_step(step, dt)
+        target = self._input("pressure", end, self.initial_pressure)
+        return self._open_pressure_step(step, dt, target)
 
-        The valve state changes only between steps. Without this cut a full
-        step keeps venting below the closing pressure, so the vented mass
-        grows with the step size.
-        """
-        if not self.relief_active:
-            return end
-        close = self.relief_close
+    def _relief_crossing(self, end, solution, pressure_factor):
+        """Locate an opening or reseating event without committing trial states."""
+        threshold = self.relief_close if self.relief_active else self.relief_open
+        direction = 1 if self.relief_active else -1
 
-        def residual(time):
-            dt = time - self.t
-            step = self._step_inputs(time, dt, self.pressure_factor())
-            temperature = self._temperature_step(step, dt)[0]
-            return step.mass * self._pressure_factor(temperature) - close
+        def residual(candidate):
+            step, temperature, *_ = candidate
+            return direction * (step.mass * self._pressure_factor(temperature) - threshold)
 
-        # Illinois false position on the end time. The lower end is the current
-        # state, above the closing pressure. The upper end always stays at or
-        # below it, so the accepted step closes the valve.
-        upper_residual = residual(end)
+        upper_residual = residual(solution)
         if upper_residual > 0:
-            return end
+            return end, solution
+        # Illinois false position. A nonpositive upper residual ensures that
+        # the accepted step triggers the existing valve-state update.
         lower, upper = self.t, end
-        lower_weight, upper_weight = self.pressure - close, upper_residual
+        lower_weight = direction * (self.pressure - threshold)
+        upper_weight = upper_residual
         moved = None
         for _ in range(60):
-            if upper_residual >= -1e-6 * close or upper - lower <= 1e-9 * max(1.0, upper):
+            if upper_residual >= -1e-8 * threshold or upper - lower <= 1e-9 * max(1.0, upper):
                 break
             time = upper - upper_weight * (upper - lower) / (upper_weight - lower_weight)
             if not lower < time < upper:
                 time = (lower + upper) / 2
-            value = residual(time)
+            candidate = self._step_solution(time, pressure_factor)
+            value = residual(candidate)
             if value <= 0:
                 upper, upper_residual, upper_weight = time, value, value
+                solution = candidate
                 if moved == "upper":
                     lower_weight /= 2
                 moved = "upper"
@@ -520,19 +525,27 @@ class Simulation:
                 if moved == "lower":
                     upper_weight /= 2
                 moved = "lower"
-        return upper
+        return upper, solution
 
     def step(self, end):
-        dt = end - self.t
-        if not isfinite(dt) or dt <= 0:
+        """Advance to end, including any intervening relief valve events."""
+        if not isfinite(end - self.t) or end <= self.t:
             raise ValueError("Step end must be after current time")
+        while self.t < end:
+            self._advance(end)
+
+    def _advance(self, end):
+        if self.relief_active:
+            # Update gas temperature and discharge during the brief venting interval.
+            end = min(end, self.t + RELIEF_OPEN_MAX_STEP_S)
+        pressure_factor = self.pressure_factor()
+        solution = self._step_solution(end, pressure_factor)
+        if self.use_relief:
+            end, solution = self._relief_crossing(end, solution, pressure_factor)
+
+        dt = end - self.t
         original_energy = self.energy()
-        step = self._step_inputs(end, dt, self.pressure_factor())
-        if self.closed:
-            updated, assembled, storage, fraction = self._temperature_step(step, dt)
-        else:
-            target = self._input("pressure", end, self.initial_pressure)
-            step, updated, assembled, storage, fraction = self._open_pressure_step(step, dt, target)
+        step, updated, assembled, storage, fraction = solution
         _, faces, boundary_out, *_ = assembled
         self.temperature = updated
         self.mass_fraction = fraction
@@ -719,5 +732,5 @@ class Simulation:
             next_time = self.t + (steps[i] if dt is None else dt)
             if next_time <= self.t:
                 raise ValueError("Time step is too small to advance time")
-            self.step(self._relief_reseat(limit if next_time >= limit - 1e-10 else next_time))
+            self._advance(limit if next_time >= limit - 1e-10 else next_time)
             yield self.record
