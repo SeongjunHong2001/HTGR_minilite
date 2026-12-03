@@ -126,6 +126,18 @@ def test_relief_valve_stops_venting_at_the_closing_pressure_for_any_step():
     assert vented[1] == pytest.approx(vented[0], rel=0.02)
 
 
+def test_cell_masses_follow_one_system_pressure():
+    sim, _ = run("s1", 30)
+    gas = sim.temperature[sim.gas_cells]
+    volume = sim.loop.volume
+    assert sim.pressure == pytest.approx(sim.mass * sim.gas.r / np.sum(volume / gas), rel=1e-12)
+    # A rated-state mass partition left the cell pressures 30 % apart here.
+    local = sim.mass_fraction * sim.mass * sim.gas.r * gas / volume
+    assert np.ptp(local) < 0.02 * sim.pressure
+    assert sim.balances()["cell_mass_error_kg_s"] < 1e-9
+    assert abs(sim.balances()["energy_error_J"]) < 1
+
+
 def test_open_core_keeps_the_prescribed_pressure_after_flow_stops():
     _, rows = run("s3-pressure", 40)
     assert rows[-1]["primary_flow_kg_s"] == 0

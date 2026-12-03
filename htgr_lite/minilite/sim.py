@@ -151,7 +151,6 @@ class Simulation:
         self.solid_storage = SolidStorage(self.solid_properties, solid_mass, materials, capacities)
         self.diagonal = np.arange(self.size)
         self.temperature = np.full(self.size, loop.inlet_temperature)
-        self.volume = float(loop.volume.sum())
         self.stagnant_T = number(plant, "stagnant_K", strict=True)
         self.stagnant_cells = np.array([loop.cells[node][0] for node in self.geometry.stagnant
                                         if node in loop.cells], dtype=int)
@@ -164,9 +163,7 @@ class Simulation:
         self.flow = loop.rated_flow
         self.pressure = self.initial_pressure
         self._steady()
-        self.reference_temperature = self.temperature[self.gas_cells].copy()
-        fractions = loop.volume / self.reference_temperature
-        self.mass_fraction = fractions / fractions.sum()
+        self.mass_fraction = self._eos_fraction(self.temperature)
         self.mass = self.initial_pressure / self.pressure_factor()
         self.initial_mass = self.mass
         self.initial_energy = self.energy()
@@ -192,11 +189,16 @@ class Simulation:
         self._record()
 
     def pressure_factor(self):
-        """Mean circuit pressure per kg, with a rated-state inventory partition."""
+        """Circuit pressure per kg of a uniform-pressure ideal gas, p = M R / sum(V_i / T_i)."""
         return self._pressure_factor(self.temperature)
 
     def _pressure_factor(self, temperature):
-        return self.gas.r * (self.mass_fraction @ temperature[self.gas_cells]) / self.volume
+        return self.gas.r / float(np.sum(self.loop.volume / temperature[self.gas_cells]))
+
+    def _eos_fraction(self, temperature):
+        """Cell shares of the gas inventory at one pressure, m_i proportional to V_i / T_i."""
+        shares = self.loop.volume / temperature[self.gas_cells]
+        return shares / shares.sum()
 
     def energy(self):
         gas_temperature = self.temperature[self.gas_cells]
@@ -392,7 +394,12 @@ class Simulation:
         return flow, speed, head(flow), power, opening
 
     def _temperature_step(self, step, dt):
-        storage = self.mass_fraction * ((step.mass - self.mass) / dt)
+        # Cell masses move to the ideal-gas shares of the start-of-step
+        # temperatures. The faces carry that redistribution with its enthalpy,
+        # so mass and energy stay conserved; the shares lag the gas by one step.
+        old_mass = self.mass_fraction * self.mass
+        fraction = self._eos_fraction(self.temperature)
+        storage = (fraction * step.mass - old_mass) / dt
         state = self._fluid()
         assembled = self._assemble(step, storage, state)
         base, faces, bound_out = assembled[:3]
@@ -411,9 +418,9 @@ class Simulation:
             solid_c = self.solid_storage.secant_capacity(old_solid, s)
             heat = base.copy()
             self._transport(heat, step, faces, bound_out, slope, intercept)
-            capacity = np.r_[self.mass_fraction * step.mass * (slope - gas.r), solid_c]
-            storage_rhs = np.r_[self.mass_fraction * (
-                self.mass * (old_h - gas.r * old_gas) - step.mass * intercept), solid_c * old_solid]
+            capacity = np.r_[fraction * step.mass * (slope - gas.r), solid_c]
+            storage_rhs = np.r_[old_mass * (old_h - gas.r * old_gas) - fraction * step.mass * intercept,
+                                solid_c * old_solid]
             heat.matrix[self.diagonal, self.diagonal] += capacity / dt
             heat.rhs += storage_rhs / dt
             updated = self._solve_heat(heat)
@@ -421,7 +428,7 @@ class Simulation:
                 raise FloatingPointError(f"Invalid temperature at t={self.t + dt:g} s")
             change = np.max(abs(updated - trial))
             if change <= 2e-9:
-                return updated, assembled, storage
+                return updated, assembled, storage, fraction
             trial = updated
         raise FloatingPointError(f"Heat capacity update failed at t={self.t + dt:g} s (temperature change {change:g} K)")
 
@@ -519,12 +526,13 @@ class Simulation:
         original_energy = self.energy()
         step = self._step_inputs(end, dt, self.pressure_factor())
         if self.closed:
-            updated, assembled, storage = self._temperature_step(step, dt)
+            updated, assembled, storage, fraction = self._temperature_step(step, dt)
         else:
             target = self._input("pressure", end, self.initial_pressure)
-            step, updated, assembled, storage = self._open_pressure_step(step, dt, target)
+            step, updated, assembled, storage, fraction = self._open_pressure_step(step, dt, target)
         _, faces, boundary_out, *_ = assembled
         self.temperature = updated
+        self.mass_fraction = fraction
         self._rates(step, assembled)
         r = self.rates
         power_balance = (r["power_W"] + r["pump_W"] + r["scs_pump_W"] + r["boundary_W"] + r["stagnant_wall_W"]
