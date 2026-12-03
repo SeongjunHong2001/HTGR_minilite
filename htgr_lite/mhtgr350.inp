@@ -84,7 +84,13 @@ ring      inner_reflector           ri=0 ro=0.824 material=graphite_H451 share=0
 ring      outer_reflector           ri=1.743 ro=2.413 material=graphite_H451 share=0.048
 ring      permanent_reflector       ri=2.413 ro=2.97 material=graphite_2020 share=0.03
 ring      core_barrel               ri=2.973 ro=3.049 material=alloy_800H share=0
-vessel    HS-07                     ri=3.275 ro=3.405 gap_ri=3.201 gap_ro=3.275
+vessel    HS-07                     ri=3.275 ro=3.408 gap_ri=3.201 gap_ro=3.275
+* R1 RPV 측벽은 z 0–17.456 m 전체가 RCCS로 복사한다 (Table I.10). HS-07은 riser 구간만 덮으므로
+* 그 위(상부 플레넘 150 옆, UPTPS 위 공간 포함)와 아래(130 옆)를 같은 벽으로 잇는다. h_inner는 HS-10·HS-09 값.
+wall      HS-07_upper               shape=cylinder inner=150 ri=3.275 L=3.8663 h_inner=100.0 radiation=rccs rpv=true
+layer     HS-07_upper.1             wall=HS-07_upper material=pressure_vessel L=0.133 n=3
+wall      HS-07_lower               shape=cylinder inner=130 ri=3.275 L=0.85 h_inner=140.0 radiation=rccs rpv=true
+layer     HS-07_lower.1             wall=HS-07_lower material=pressure_vessel L=0.133 n=3
 rccs      cavity                    node=930 ambient_K=294.15 fixed_K=303.15 radius=4.633 emissivity=0.8 panel_J_K=46268398.26839827 chimney_H=39.51 air_A=2.291 air_D=0.0707 air_L=19.2 air_K=9.83 panel_A=2491
 wall      HS-09_floor               shape=slab inner=230 outer=130 h_inner=140.0 h_outer=100.0 A=27.77
 layer     HS-09_floor.1             wall=HS-09_floor material=ceramic_tile L=0.05 n=2

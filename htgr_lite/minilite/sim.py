@@ -116,6 +116,9 @@ class Simulation:
                                  model=self.case.get("sg_model", "SG-R"),
                                  retained_profile=self.case.get("sg_retained_profile", False)) if self.closed else None
         self.structures = tuple(structures(deck, loop, self.core, self.case, solid))
+        # The RPV peak covers HS-07 and its sections above and below the riser span.
+        self.rpv_cells = np.concatenate([self.core.vessel, *(part.cells.ravel() for part in self.structures
+                                                              if part.rpv)])
         self.pump_cell = loop.cells[node_id(pump["to"])][0] if self.closed else loop.inlet
         self.main_pump_id = node_id(pump["from"])
         if self.closed:
@@ -597,7 +600,7 @@ class Simulation:
                     comparison_stagnant_kg=self.stagnant_comparison_volume * self.pressure / (self.gas.r * self.stagnant_T),
                     core_inlet_K=self.temperature[loop.upper], core_outlet_K=self.temperature[loop.outlet],
                     sg_outlet_K=self.temperature[self.sg.cells[-1]] if self.sg else None,
-                    vessel_K=float(np.max(self.temperature[core.vessel])),
+                    vessel_K=float(np.max(self.temperature[self.rpv_cells])),
                     fuel_center_K=core.peak_fuel(self.temperature, self.gas, self.pressure),
                     gas_max_K=float(np.max(fluid["T_bulk"])), gas_min_K=float(np.min(fluid["T_bulk"])),
                     gas_in_range=bool(gas_in_range),
