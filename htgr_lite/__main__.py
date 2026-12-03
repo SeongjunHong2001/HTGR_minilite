@@ -18,16 +18,29 @@ def write_geometry(file, sim):
     for name in loop.cells:
         cell = geo.cells[name]
         nodes[name] = {key: value.tolist() if isinstance(value, np.ndarray) else value for key, value in cell.items()}
+    state_capacity = sim.solid_storage.secant_capacity(sim.temperature[sim.solid_cells], sim.temperature[sim.solid_cells])
+    first_solid = sim.solid_cells.start
+    devices = []
+    if sim.closed:
+        devices.append(sim.main_pump_id)
+    if sim.mlsv:
+        devices.append("350")
+    if sim.slsv:
+        devices.extend(("410", "420"))
     data = dict(
         source=str(geo.path.resolve()),
         hydraulic_nodes=nodes, original_junctions=geo.junctions,
         active_connections=[dict(id=name, upstream=a, downstream=b, model=kind)
-                            for name, a, b, kind in loop.junctions],
+                            for name, a, b, kind, _ in loop.active_connections],
+        active_devices=devices, core_flow_paths=list(geo.core_channels),
         core_fuel_volume_m3={col.label: col.V_fuel.tolist() for col in solid_geometry.columns},
         core_block_volume_m3={col.label: col.V_block.tolist() for col in solid_geometry.columns},
         core_reflector_radii_m=solid_geometry.ring_bounds,
         vessel_radii_m=[sim.core.ri, sim.core.ro], vessel_elevations_m=sim.core.vessel_faces.tolist(),
+        vessel_radial_faces_m=sim.core.vessel_radial_faces.tolist(),
         sg_area_m2=sim.sg.area.tolist() if sim.sg else None,
+        sg_wall_heat_capacity_J_K=state_capacity[sim.sg.wall - first_solid].tolist() if sim.sg else None,
+        sg_secondary_heat_capacity_J_K=state_capacity[sim.sg.water - first_solid].tolist() if sim.sg else None,
         active_heat_structures=[part.name for part in sim.structures],
         design_loss_calibration=loop.loss_calibration, rated_head_Pa=sim.rated_head,
     )
@@ -106,6 +119,9 @@ def main(argv=None):
             for name, cells in sim.loop.cells.items():
                 print(f"  {name:20} {len(cells):2} cells, {sim.loop.volume[cells].sum():9.4f} m3")
             print(f"Gas cells: {len(sim.loop.names)}, solid/secondary cells: {len(sim.solid_materials)}")
+            axial, radial = sim.core.vessel_grid.shape
+            print(f"RPV wall: {axial} axial x {radial} radial cells")
+            print("Active junctions:", " ".join(name for name, _, _, _, _ in sim.loop.active_connections))
             print(f"Rated flow: {sim.flow:g} kg/s, pressure: {sim.pressure:g} Pa")
             return 0
         initial = sim.temperature.copy()

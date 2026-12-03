@@ -7,9 +7,9 @@ from math import isfinite
 import numpy as np
 from scipy.optimize import brentq
 
-from .core import Core, Heat, SolidProperties, SolidStorage, SteamGenerator, heat_capacity_secant, structures
+from .core import Core, Heat, SolidProperties, SolidStorage, SteamGenerator, WaterCooler, heat_capacity_secant, structures
 from .deck import DEFAULT_DECK, Deck, grid, node_id, number
-from .loop import Air, Geometry, Helium, Loop, blowdown
+from .loop import Air, Circulator, Geometry, GRAVITY, Helium, Loop, ParallelCore, Valve, blowdown, friction_dp
 
 
 @dataclass(frozen=True)
@@ -21,6 +21,12 @@ class Step:
     mass: float
     release: float = 0.0
     isolated: bool = False
+    core_flow: np.ndarray | None = None
+    speed: float = 1.0
+    mlsv_opening: float = 1.0
+    slsv_opening: float = 0.0
+    pump_head: float | None = None
+    scs_pump_heat: float = 0.0
 
 
 class Simulation:
@@ -35,7 +41,7 @@ class Simulation:
         self.closed = domain == "loop"
         plant = deck.one("plant")
         pump = deck.one("pump")
-        self.geometry = Geometry(deck)
+        self.geometry = Geometry(deck, split_bypass=self.case.get("split_bypass", False))
         self.solid_properties = SolidProperties(self.case)
         self.loop = loop = Loop(deck, self.geometry, self.closed, "scs" in self.case)
         self.rated_power = number(plant, "power_W", strict=True)
@@ -64,6 +70,13 @@ class Simulation:
         self.use_relief = self.case.get("relief", False)
         self.fixed_sg = self.case.get("fixed_sg", False)
         self.check_valve = self.case.get("check_valve", False)
+        self.circulator = Circulator(pump, loop.rated_flow, self.rated_pump_heat) if self.closed and "rotor_J" in pump else None
+        devices = deck.cards["device"]
+        self.mlsv = Valve(devices["350"]) if self.check_valve and "350" in devices else None
+        self.slsv = Valve(devices["420"]) if "scs" in self.case and "420" in devices else None
+        scs_pump = devices.get("410", {})
+        self.scs_rated_flow = number(scs_pump, "flow_kg_s", default=11.6, strict=True)
+        self.scs_rated_heat = number(scs_pump, "heat_W", default=0.0)
         if "flow" in self.signals and self.trip >= 0:
             raise ValueError("Choose either a prescribed flow or momentum coastdown")
         if self.scs_stop >= 0 and not 0 <= self.scs_start < self.scs_stop:
@@ -88,9 +101,14 @@ class Simulation:
             return np.arange(start, start + count)
 
         self.core = Core(deck, self.geometry, loop, self.solid_properties, self.case, solid)
-        self.sg = SteamGenerator(deck.one("sg"), loop, self.solid_properties, solid) if self.closed else None
+        self.sg = SteamGenerator(deck.one("sg"), loop, self.solid_properties, solid,
+                                 retained_profile=self.case.get("sg_retained_profile", False)) if self.closed else None
         self.structures = tuple(structures(deck, loop, self.core, self.case, solid))
         self.pump_cell = loop.cells[node_id(pump["to"])][0] if self.closed else loop.inlet
+        self.main_pump_id = node_id(pump["from"])
+        if self.closed:
+            pump_return = self.geometry.junction_groups["pump_return"][-1]
+            self.main_return_cell = loop.cells[str(self.geometry.junctions[pump_return]["from"])][-1]
         release = deck.one("release")
         release_node = self.case.get("break_node", release["node"])
         self.release_cell = loop.cells[node_id(release_node)][0] if self.closed else loop.outlet
@@ -106,9 +124,10 @@ class Simulation:
         if self.use_relief and "break" in self.signals:
             raise ValueError("Select a break or relief discharge path for each case")
         scs = deck.one("scs")
+        self.scs_cooler = WaterCooler(scs, loop) if "UA_W_K" in scs and "scs" in self.case else None
         self.scs_sink = number(scs, "water_K", strict=True)
         self.scs_water_cp = number(scs, "water_kg_s") * number(scs, "water_cp", strict=True)
-        self.scs_efficiency = number(scs, "effectiveness", strict=True)
+        self.scs_efficiency = number(scs, "effectiveness", default=0.8, strict=True)
         if self.scs_efficiency >= 1:
             raise ValueError("SCS effectiveness must be below one")
 
@@ -126,8 +145,7 @@ class Simulation:
                                         if node in loop.cells], dtype=int)
         self.stagnant_edges = np.flatnonzero(np.isin(loop.right, self.stagnant_cells))
         self.temperature[self.stagnant_cells] = self.stagnant_T
-        front_cells = [loop.cells[node][0] for node in self.geometry.channels.values()]
-        self.core_feeds = (loop.left == loop.upper) & np.isin(loop.right, front_cells)
+        self.core_feeds = loop.core_feed_edges
         self.t = 0.0
         self.flow = loop.rated_flow
         self.pressure = self.initial_pressure
@@ -140,6 +158,11 @@ class Simulation:
         self.initial_energy = self.energy()
         fluid = self._fluid()
         loop.calibrate_losses(fluid["rho"], fluid["mu"])
+        self.circulator_rho = fluid["rho"][self.main_return_cell] if self.closed else None
+        self.parallel_core = None
+        if self.geometry.bypass_paths or self.case.get("parallel_core", False):
+            self.parallel_core = ParallelCore(loop, fluid["rho"], fluid["mu"])
+        self.core_flow = loop.rated_core_flow.copy()
         self.rated_head = sum(loop.loss(self.flow, fluid["rho"], fluid["mu"])) - loop.buoyancy(fluid["rho"])
         self.net_mass = self.net_energy = self.vented = 0.0
         self.replacement_mass = self.replacement_energy = 0.0
@@ -169,12 +192,13 @@ class Simulation:
     def _assemble(self, step, storage, state):
         loop = self.loop
         heat = Heat(self.size)
-        faces, boundary_out = loop.faces(step.flow, step.scs, storage, self.release_cell, step.release)
+        faces, boundary_out = loop.faces(step.flow, step.scs, storage, self.release_cell, step.release, step.core_flow)
         cell_flow = loop.cell_flow(faces, step.flow, boundary_out)
         if self.closed:
             heat.rhs[self.pump_cell] += step.pump
             self.sg.add_heat(heat, abs(step.flow) / loop.rated_flow, step.isolated, self.fixed_sg)
         old = self.temperature
+        water_ua = None
         if self.geometry.scs_node in loop.cells:
             cells = loop.cells[self.geometry.scs_node]
             area = self.geometry.scs_area
@@ -182,7 +206,10 @@ class Simulation:
             ua = state["k"][parent] * loop.area[cells[0]] / loop.length[cells[0]]
             heat.link(parent, cells[0], ua)
             heat.link(cells[:-1], cells[1:], ua)
-            if step.scs > 0:
+            heat.rhs[loop.inlet] += step.scs_pump_heat
+            if self.scs_cooler:
+                water_ua = self.scs_cooler.add_heat(heat, step.scs)
+            elif step.scs > 0:
                 gas_capacity = step.scs * float(state["cp"][cells].mean())
                 effective = self.scs_efficiency * min(1.0, self.scs_water_cp / gas_capacity)
                 if effective > 0:
@@ -194,7 +221,7 @@ class Simulation:
         exchanged = self.core.add_heat(heat, old, step.power, state, cell_flow, self.gas, self.pressure)
         for structure in self.structures:
             structure.add_heat(heat, old, state, cell_flow)
-        return heat, faces, boundary_out, cell_flow, exchanged
+        return heat, faces, boundary_out, cell_flow, exchanged, water_ua
 
     def _transport(self, heat, step, faces, bound_out, slope, intercept):
         h_in = self.gas.enthalpy(self.pressure, self.loop.inlet_temperature)
@@ -216,9 +243,16 @@ class Simulation:
         return np.linalg.solve(heat.matrix / diagonal[:, None], heat.rhs / diagonal)
 
     def _rates(self, step, assembled):
-        heat, faces, bound_out, cell_flow, exchanged = assembled
+        heat, faces, bound_out, cell_flow, exchanged, water_ua = assembled
+        self.face_flow = faces
+        self.last_step = step
         self.cell_flow = cell_flow
         removed = heat.removals(self.temperature)
+        scs_removed = removed.get("scs", 0.0)
+        self.scs_water_out = ()
+        if self.scs_cooler:
+            self.scs_water_out = self.scs_cooler.outlets(self.temperature, water_ua)
+            scs_removed = self.scs_cooler.capacity * (self.scs_water_out[0] - self.scs_cooler.inlet)
         t_out = self.temperature[self.loop.outlet] if bound_out >= 0 else self.loop.inlet_temperature
         boundary_heat = 0.0 if self.closed else (
             step.flow * self.gas.enthalpy(self.pressure, self.loop.inlet_temperature)
@@ -228,8 +262,12 @@ class Simulation:
         h_up = self.gas.enthalpy(self.pressure, np.where(breathing >= 0, t_neighbour, self.stagnant_T))
         u_stagnant = self.gas.enthalpy(self.pressure, self.stagnant_T) - self.gas.r * self.stagnant_T
         wall_heat = float(np.sum(breathing * (u_stagnant - h_up)))
-        self.rates = dict(power_W=step.power, pump_W=step.pump, sg_W=removed.get("sg", 0.0),
-                          rccs_W=removed["rccs"], scs_W=removed.get("scs", 0.0),
+        air_capacity = exchanged["rccs_air_capacity"]
+        exchanged = {k: v for k, v in exchanged.items() if k != "rccs_air_capacity"}
+        if self.core.rccs_air:
+            exchanged["rccs_air_out_K"] = self.core.ambient + (removed["rccs"] / air_capacity if air_capacity else 0.0)
+        self.rates = dict(power_W=step.power, pump_W=step.pump, scs_pump_W=step.scs_pump_heat,
+                          sg_W=removed.get("sg", 0.0), rccs_W=removed["rccs"], scs_W=scs_removed,
                           vent_W=step.release * self.gas.enthalpy(self.pressure, self.temperature[self.release_cell]),
                           boundary_W=boundary_heat, stagnant_wall_W=wall_heat, vent_kg_s=step.release,
                           primary_flow_kg_s=step.flow, core_flow_kg_s=float(faces[self.core_feeds].sum()),
@@ -276,23 +314,58 @@ class Simulation:
             power_fraction = self._input("shutdown", end, 1.0, origin=self.scram)
         flow = self._input("flow", end, 1.0) * self.loop.rated_flow
         speed = 1.0
+        head = None
+        mlsv_opening = self.last_step.mlsv_opening
+        state = self._fluid()
+        density, mu = state["rho"], state["mu"]
+        pump = self.rated_pump_heat * max(0.0, flow / self.loop.rated_flow)
         if 0 <= self.trip <= self.t:
-            speed = 1 / (1 + (end - self.trip) / self.coastdown)
-            state = self._fluid()
-            density, mu = state["rho"], state["mu"]
-            driving = self.rated_head * speed**2 + self.loop.buoyancy(density)
-            flow = self.loop.momentum(self.flow, dt, driving, density, mu, self.check_valve)
-        pump = self.rated_pump_heat * speed**2 * max(0.0, flow / self.loop.rated_flow)
+            flow, speed, head, pump, mlsv_opening = self._coastdown(end, dt, density, mu)
+        elif self.closed:
+            head = (sum(self.loop.loss(flow, density, mu)) - self.loop.buoyancy(density)
+                    + self.loop.inertia * (flow - self.flow) / dt)
         scs_open = 0 <= self.scs_start <= self.t and (self.scs_stop < 0 or self.t < self.scs_stop)
         scs = self._input("scs", end, 0.0) if scs_open else 0.0
+        slsv_opening = self.slsv.advance(self.last_step.slsv_opening, float(scs_open), dt) if self.slsv else 0.0
+        scs_heat = self.scs_rated_heat * (scs / self.scs_rated_flow)**3
+        core_flow = None
+        if self.parallel_core:
+            core_flow = self.parallel_core.advance(self.core_flow, flow + scs, dt, density, mu)
         if self.closed:
             mass = self._vent(end, pressure_factor, dt)
             release = (self.mass - mass) / dt
         else:
             mass = self._input("pressure", end, self.initial_pressure) / pressure_factor
             release = 0.0
-        return Step(flow, scs, self.rated_power * power_fraction, pump, mass, release,
-                    0 <= self.sg_isolation <= self.t)
+        return Step(flow, scs, self.rated_power * power_fraction, pump, mass, release=release,
+                    isolated=0 <= self.sg_isolation <= self.t, core_flow=core_flow, speed=speed,
+                    mlsv_opening=mlsv_opening, slsv_opening=slsv_opening, pump_head=head, scs_pump_heat=scs_heat)
+
+    def _coastdown(self, end, dt, density, viscosity):
+        loop = self.loop
+        buoyancy = loop.buoyancy(density)
+        if self.circulator is None or self.case.get("coastdown_s") is not None:
+            speed = 1 / (1 + (end - self.trip) / self.coastdown)
+            head = self.rated_head * speed**2
+            flow = loop.momentum(self.flow, dt, head + buoyancy, density, viscosity, self.check_valve)
+            return flow, speed, head, self.rated_pump_heat * speed**2 * max(0.0, flow / loop.rated_flow), 1.0
+        pump = self.circulator
+        inlet_density = density[self.main_return_cell]
+        rho_ratio = inlet_density / self.circulator_rho
+        speed = pump.coastdown(self.last_step.speed, self.flow, rho_ratio, dt)
+
+        def head(flow):
+            return pump.head(flow, speed, rho_ratio, self.rated_head)
+
+        opening, drag = self.last_step.mlsv_opening, 0.0
+        if self.mlsv:
+            free_flow_head = head(0.0) + buoyancy
+            opening = self.mlsv.advance(opening, self.mlsv.target(free_flow_head), dt)
+            drag = self.mlsv.resistance(opening, inlet_density)
+        flow = loop.momentum(self.flow, dt, buoyancy, density, viscosity, self.check_valve and self.mlsv is None,
+                             drive=head, valve_drag=drag)
+        power = pump.torque(flow, speed, rho_ratio) * pump.omega * speed
+        return flow, speed, head(flow), power, opening
 
     def _temperature_step(self, step, dt):
         storage = self.mass_fraction * ((step.mass - self.mass) / dt)
@@ -381,13 +454,15 @@ class Simulation:
         else:
             target = self._input("pressure", end, self.initial_pressure)
             step, updated, assembled, storage = self._open_pressure_step(step, dt, target)
-        _, faces, boundary_out, _, _ = assembled
+        _, faces, boundary_out, *_ = assembled
         self.temperature = updated
         self._rates(step, assembled)
         r = self.rates
-        power_balance = (r["power_W"] + r["pump_W"] + r["boundary_W"] + r["stagnant_wall_W"]
+        power_balance = (r["power_W"] + r["pump_W"] + r["scs_pump_W"] + r["boundary_W"] + r["stagnant_wall_W"]
                          - r["sg_W"] - r["rccs_W"] - r["scs_W"] - r["vent_W"])
         self.t, self.flow, self.mass = float(end), step.flow, step.mass
+        if step.core_flow is not None:
+            self.core_flow = step.core_flow
         self.pressure = self.mass * self.pressure_factor()
         self.vented += step.release * dt
         self.net_energy += power_balance * dt
@@ -454,7 +529,54 @@ class Simulation:
                     primary_friction_Pa=friction, primary_form_loss_Pa=form,
                     primary_buoyancy_Pa=loop.buoyancy(fluid["rho"]),
                     sg_isolated=0 <= self.sg_isolation <= self.t,
-                    relief_open=self.relief_active, **self.rates)
+                    relief_open=self.relief_active, **self.rates, **self.hydraulic_observation(fluid))
+
+    def hydraulic_observation(self, fluid):
+        """Report signed junction fluxes and the solved zero-volume device port drops."""
+        step, loop = self.last_step, self.loop
+        out = {f"junction.{name}.kg_s": float(self.face_flow[edge])
+               for name, _, _, _, edge in loop.active_connections}
+        for kind, mask in (("inlet", loop.core_feed_edges), ("outlet", loop.core_exit_edges)):
+            for edge in np.flatnonzero(mask):
+                name = self.geometry.core_channels[loop.core_edge_channel[edge]]
+                out[f"core_flow.{name}.{kind}_kg_s"] = float(self.face_flow[edge])
+        if self.closed:
+            rho = fluid["rho"][self.main_return_cell]
+            flow = out[f"junction.{self.geometry.pump_junction}.kg_s"]
+            drop = self.mlsv.resistance(step.mlsv_opening, rho) * flow * abs(flow) if self.mlsv else 0.0
+            head = step.pump_head if step.pump_head is not None else self.rated_head
+            inlet = self.pressure - drop
+            pump_id = self.main_pump_id
+            out.update({f"device.{pump_id}.inlet_Pa": inlet, f"device.{pump_id}.outlet_Pa": inlet + head,
+                        f"device.{pump_id}.speed_ratio": step.speed})
+            if self.mlsv:
+                out.update({"device.350.opening": step.mlsv_opening,
+                            "device.350.inlet_Pa": self.pressure, "device.350.outlet_Pa": inlet})
+        if self.slsv:
+            cells = self.scs_cooler.cells if self.scs_cooler else loop.cells[self.geometry.scs_node]
+            density, viscosity = fluid["rho"][cells], fluid["mu"][cells]
+            flow = out["junction.J22.kg_s"]
+            valve_drop = self.slsv.resistance(step.slsv_opening, density[-1]) * flow * abs(flow)
+            pipe_drop = friction_dp(flow, density, viscosity, loop.length[cells], loop.diameter[cells],
+                                    loop.area[cells]).sum() + GRAVITY * (density * loop.dz[cells]).sum()
+            # Anchor at 230 and recover the 130 return pressure from the riser
+            # and average core path. The branch pump supplies the remaining head.
+            path = np.r_[self.core.riser, loop.cells[self.geometry.channels["average"]]]
+            path_flow = step.flow + step.scs
+            rho_path, mu_path = fluid["rho"][path], fluid["mu"][path]
+            friction = friction_dp(self.cell_flow[path] * np.sign(path_flow), rho_path, mu_path,
+                                   loop.length[path], loop.diameter[path], loop.area[path]).sum()
+            return_pressure = self.pressure + friction + GRAVITY * (rho_path * loop.dz[path]).sum()
+            for section in ("riser", "core"):
+                if section in loop.loss_sections:
+                    cell, coefficient = loop.loss_sections[section]
+                    return_pressure += coefficient / fluid["rho"][cell] * path_flow * abs(path_flow)
+            out.update({"device.410.inlet_Pa": self.pressure - pipe_drop,
+                        "device.410.outlet_Pa": return_pressure + valve_drop,
+                        "device.420.inlet_Pa": return_pressure + valve_drop,
+                        "device.420.outlet_Pa": return_pressure, "device.420.opening": step.slsv_opening})
+        out.update({f"sche.920.outlet.{i + 1}_K": float(value) for i, value in enumerate(self.scs_water_out)})
+        return out
 
     def _record(self):
         row = self.observation()
@@ -488,6 +610,11 @@ class Simulation:
         yield self.record
         starts, steps = self.grid
         knots = [self.trip, self.sg_isolation, self.scs_start, self.scs_stop]
+        if self.slsv:
+            if self.scs_start >= 0:
+                knots.append(self.scs_start + self.slsv.open_time)
+            if self.scs_stop >= 0:
+                knots.append(self.scs_stop + self.slsv.close_time)
         for name, signal in self.signals.items():
             if name != "shutdown":
                 knots.extend(signal.times)
