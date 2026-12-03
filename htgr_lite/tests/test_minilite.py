@@ -107,6 +107,25 @@ def test_relief_valve_reseats_at_the_lower_threshold():
     assert abs(sim.balances()["mass_error_kg"]) < 1e-8
 
 
+def test_relief_valve_stops_venting_at_the_closing_pressure_for_any_step():
+    vented = []
+    for dt in (0.05, 1.0):
+        deck = Deck()
+        deck.cards["case"]["s0-loop"]["relief"] = True
+        pressure = deck.one("plant")["pressure_Pa"]
+        release = deck.one("release")
+        release["open_Pa"], release["close_Pa"] = pressure - 1000, pressure - 10000
+        sim, rows = run("s0-loop", 3, dt, deck=deck)
+        closed, = sim.events["relief_closed"]
+        row = next(row for row in rows if row["time_s"] == closed)
+        assert release["close_Pa"] * (1 - 1e-5) <= row["pressure_Pa"] <= release["close_Pa"]
+        assert rows[-1]["vented_kg"] == pytest.approx(row["vented_kg"])
+        assert abs(sim.balances()["mass_error_kg"]) < 1e-8
+        vented.append(sim.vented)
+    # Without the reseat cut the 1 s step vented 3.3 times the 0.05 s amount.
+    assert vented[1] == pytest.approx(vented[0], rel=0.02)
+
+
 def test_open_core_keeps_the_prescribed_pressure_after_flow_stops():
     _, rows = run("s3-pressure", 40)
     assert rows[-1]["primary_flow_kg_s"] == 0
