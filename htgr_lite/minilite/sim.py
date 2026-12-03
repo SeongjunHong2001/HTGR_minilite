@@ -467,6 +467,51 @@ class Simulation:
             other *= multiplier
         raise FloatingPointError(f"Open-core pressure balance failed at t={self.t + dt:g} s")
 
+    def _relief_reseat(self, end):
+        """Shorten an open-relief step so it ends where the valve recloses.
+
+        The valve state changes only between steps. Without this cut a full
+        step keeps venting below the closing pressure, so the vented mass
+        grows with the step size.
+        """
+        if not self.relief_active:
+            return end
+        close = self.relief_close
+
+        def residual(time):
+            dt = time - self.t
+            step = self._step_inputs(time, dt, self.pressure_factor())
+            temperature = self._temperature_step(step, dt)[0]
+            return step.mass * self._pressure_factor(temperature) - close
+
+        # Illinois false position on the end time. The lower end is the current
+        # state, above the closing pressure. The upper end always stays at or
+        # below it, so the accepted step closes the valve.
+        upper_residual = residual(end)
+        if upper_residual > 0:
+            return end
+        lower, upper = self.t, end
+        lower_weight, upper_weight = self.pressure - close, upper_residual
+        moved = None
+        for _ in range(60):
+            if upper_residual >= -1e-6 * close or upper - lower <= 1e-9 * max(1.0, upper):
+                break
+            time = upper - upper_weight * (upper - lower) / (upper_weight - lower_weight)
+            if not lower < time < upper:
+                time = (lower + upper) / 2
+            value = residual(time)
+            if value <= 0:
+                upper, upper_residual, upper_weight = time, value, value
+                if moved == "upper":
+                    lower_weight /= 2
+                moved = "upper"
+            else:
+                lower, lower_weight = time, value
+                if moved == "lower":
+                    upper_weight /= 2
+                moved = "lower"
+        return upper
+
     def step(self, end):
         dt = end - self.t
         if not isfinite(dt) or dt <= 0:
@@ -663,5 +708,5 @@ class Simulation:
             next_time = self.t + (steps[i] if dt is None else dt)
             if next_time <= self.t:
                 raise ValueError("Time step is too small to advance time")
-            self.step(limit if next_time >= limit - 1e-10 else next_time)
+            self.step(self._relief_reseat(limit if next_time >= limit - 1e-10 else next_time))
             yield self.record
