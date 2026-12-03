@@ -115,12 +115,14 @@ release   primary                   node=110 cd=0.8 back_Pa=100000 open_Pa=71800
 * 출력과 유량은 정격 대비 비율, 압력·방출 면적·SCS는 절대값.
 * shutdown 표의 시간 원점은 각 케이스의 스크램 신호이다.
 signal shutdown t_s=0:10:100:3600:18000:36000:72000:108000:864000:8640000:100984320 values=1:0.065:0.038:0.015:0.0085:0.0077:0.0066:0.0056:0.0037:0.00097:0.00004
+* S3는 정지 후 첫 10초 총출력 램프 이후 PSID Table 4.2-15 값을 로그–로그로 보간한다.
+signal shutdown-dcc t_s=0:10:100:3600:18000:36000:72000:108000:864000:8640000:100984320 values=1:0.065:0.038:0.015:0.0085:0.0077:0.0066:0.0056:0.0037:0.00097:0.00004 mode=loglog
 signal shutdown-pcc t_s=0:3:10:100:3600:18000:36000:72000:108000:864000:8640000:100984320 values=1:0.065:0.065:0.038:0.015:0.0085:0.0077:0.0066:0.0056:0.0037:0.00097:0.00004
 signal flow30 t_s=0:30 values=1:0
 signal flow20 t_s=0:20 values=1:0
 signal pressure-pcc t_s=0:30 values=6390000:5000000
 signal pressure-dcc t_s=0:20 values=6390000:100000
-signal break-dcc t_s=0:0.1 values=0:0.00817
+signal break-dcc t_s=0 values=0.00817 mode=step
 signal break-transient t_s=0:1:1.1 values=0:0:0.00817
 signal scs-ramp t_s=0:310:450 values=0:0:11.7
 signal scs-start t_s=0:311:371 values=0:0:10.2
@@ -141,15 +143,18 @@ case s1-core extends=s1 description="S1 노심 단독 30초" domain=core pressur
 case s1-core-20s extends=s1-core description="S1 노심 단독 20초" flow=flow20
 case s1-inertia domain=loop description="순환기 트립과 저유량 스크램" end_s=300 grid_s=0:30 dt_s=0.05:0.5 trip_s=1 check_valve=true scram_below_kg_s=125 scram_delay_s=0.5 shutdown=shutdown fixed_rccs=true
 case s1b domain=loop description="S1b 증기발생기 격리와 정지냉각 기동" end_s=600 grid_s=0:30:300 dt_s=0.1:0.5:1 trip_s=0 check_valve=true scram_s=0 shutdown=shutdown isolate_s=10 scs_start_s=300 scs=scs-ramp sg_retained_profile=true
-case s2 extends=s1 description="S2 가압 전도냉각" end_s=360000 grid_s=0:60:600:3600:36000 dt_s=0.1:1:10:60:120 scram_s=57 shutdown=shutdown-pcc isolate_s=0 pressure_Pa=6390000 relief=true heads=upper duct_wall=false sg_vessel=false barrel_gap=true split_bypass=true parallel_core=true sg_retained_profile=true
+case s2 extends=s1 description="S2 가압 전도냉각" end_s=360000 grid_s=0:60:600:3600:36000 dt_s=0.1:1:10:60:120 scram_s=57 shutdown=shutdown-pcc isolate_s=0 pressure_Pa=6390000 relief=true heads=upper duct_wall=false sg_vessel=false split_bypass=true parallel_core=true sg_retained_profile=true
 case s2-20s extends=s2 description="S2 20초 유량 감소" flow=flow20 end_s=540000
 case s2-delayed extends=s2 description="S2 지연 스크램" scram_s=300 end_s=540000
 case s2-fixed-rccs extends=s2 description="S2 고정 경계 RCCS 비교" fixed_rccs=true
 case s2-pressure extends=s2 description="S2 노심 단독 5 MPa 비교" domain=core isolate_s=-1 relief=false pressure=pressure-pcc fixed_rccs=true
 case s2-natural domain=loop description="가압 자연순환 검산" end_s=430 grid_s=0:30 dt_s=0.1:0.5 trip_s=1 scram_s=1 shutdown=shutdown fixed_rccs=true
-case s3 extends=s2 description="S3 감압 전도냉각" end_s=540000 grid_s=0:1:30:120:600:3600:36000 dt_s=0.025:0.1:0.5:2:10:60:120 pressure_Pa=6337300 relief=false flow=flow20 break=break-dcc scram_s=20 shutdown=shutdown fixed_rccs=true fixed_sg=true heads=both solid_mode=temperature_fluence h451_fluence=3e25 g2020_fluence=2e23 barrel_gap=false split_bypass=false sg_retained_profile=false
-case s3-air extends=s3 description="S3 감압 후 건조공기 치환" air_below_Pa=101000
-case s3-pressure extends=s1-core-20s description="S3 노심 단독 지정 감압" end_s=360000 grid_s=0:30:120:600:3600 dt_s=0.1:0.5:2:10:60 pressure=pressure-dcc scram_s=30 heads=both solid_mode=temperature_fluence h451_fluence=3e25 g2020_fluence=2e23
+* S3 조사보고서와 01~03 CSV. SRDC-10은 파단 방출로 압력을 계산한다.
+* 110은 증기발생기 상부 압력방출계통 관통부의 근사 위치이며 Cd=0.8은 보고서의 추정값이다.
+case s3 domain=loop description="S3 PSID SRDC-10 파단 감압 전도냉각" end_s=540000 grid_s=0:1:30:120:600:3600:36000 dt_s=0.025:0.1:0.5:2:10:60:120 pressure_Pa=6337300 flow=flow20 break=break-dcc break_node=110 break_cd=0.8 break_back_Pa=100000 scram_s=20 shutdown=shutdown-dcc isolate_s=0 sg_model=SG-0 duct_wall=false sg_vessel=false fixed_rccs=true heads=both parallel_core=true solid_mode=temperature_fluence h451_fluence=3e25 g2020_fluence=2e23 effective_block_conduction=true reflector_barrel_gap_m=0.0035 fuel_limit_K=1873.15 vessel_limit_K=803.15
+case s3-air extends=s3 description="S3 감압 후 전 계통 건조공기 치환 민감도" air_below_Pa=101000
+* R7 II-1a 비교. 노심 단독에 20초 감압과 30초 정지를 지정한다.
+case s3-pressure extends=s1-core-20s description="S3 R7 II-1a 노심 단독 지정 감압" end_s=360000 grid_s=0:30:120:600:3600 dt_s=0.1:0.5:2:10:60 pressure=pressure-dcc scram_s=30 shutdown=shutdown-dcc heads=both parallel_core=true solid_mode=temperature_fluence h451_fluence=3e25 g2020_fluence=2e23 effective_block_conduction=true reflector_barrel_gap_m=0.0035 fuel_limit_K=1873.15 vessel_limit_K=803.15
 case power-step extends=s0-loop description="출력 계단 입력" power=power-step end_s=600 dt_s=0.5
 case power-linear extends=s0-loop description="출력 선형 이력" power=power-linear end_s=600 dt_s=0.5
 case flow-linear extends=s0-loop description="지정 유량 이력" flow=flow-linear end_s=600 dt_s=0.5

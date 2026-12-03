@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .minilite.deck import DEFAULT_DECK, Deck
+from .minilite.deck import DEFAULT_DECK, Deck, number
 from .minilite.sim import Simulation
 
 
@@ -41,6 +41,7 @@ def write_geometry(file, sim):
         core_reflector_radii_m=solid_geometry.ring_bounds,
         vessel_radii_m=[sim.core.ri, sim.core.ro], vessel_elevations_m=sim.core.vessel_faces.tolist(),
         vessel_radial_faces_m=sim.core.vessel_radial_faces.tolist(),
+        riser_duct_coverage_fraction=sim.core.duct_fraction,
         rccs_boundary_node=sim.core.rccs_boundary_node,
         rccs_fixed_boundary_K=sim.core.fixed_sink if sim.core.fixed else None,
         sg_area_m2=sim.sg.area.tolist() if sim.sg else None,
@@ -66,13 +67,20 @@ def write_properties(file, sim, initial, first, last):
         fluid = gas.state(p, t)
         writer.writerows((sample, cell, gas.name, t[i], p, fluid["rho"][i], fluid["cp"][i],
                           fluid["mu"][i], fluid["k"][i]) for i, cell in enumerate(sim.loop.names))
-        for cell, material, temp in zip(sim.state_names[sim.solid_cells], sim.solid_materials,
-                                        state[sim.solid_cells]):
+        model = sim.core.model
+        block_conductivity = {}
+        if model.effective_block_conduction:
+            for column in model.columns:
+                cells = sim.core.cells[model.slices[(column.label, "block")]][column.fuel]
+                radial, _ = model.unit_cell_conductivities(column, state[cells], gas, p)
+                block_conductivity.update(zip(cells, radial, strict=True))
+        for i, material in enumerate(sim.solid_materials, start=sim.solid_cells.start):
             if material:
                 props = sim.solid_properties
-                writer.writerow((sample, cell.removeprefix("T_K."), material, temp, None,
-                                 props.density(material), props.cp(material, temp), None,
-                                 props.conductivity(material, temp)))
+                cell, temp = sim.state_names[i], state[i]
+                conductivity = block_conductivity[i] if i in block_conductivity else props.conductivity(material, temp)
+                writer.writerow((sample, cell.removeprefix("T_K."), material, temp, None, props.density(material),
+                                 props.cp(material, temp), None, conductivity))
 
 
 def write_results(path, sim, initial, rows):
@@ -98,6 +106,15 @@ def write_results(path, sim, initial, rows):
                               solid="R1 AIV.1–12, minilite.core"),
         initial=rows[0], final=rows[-1],
     )
+    temperature_checks = {}
+    for output, field in (("fuel_center_K", "fuel_limit_K"), ("vessel_K", "vessel_limit_K")):
+        if field in sim.case:
+            limit = number(sim.case, field, strict=True)
+            peak = sim.peaks[output]
+            temperature_checks[output] = dict(peak_K=peak["value"], peak_time_s=peak["time_s"],
+                                              limit_K=limit, margin_K=limit - peak["value"])
+    if temperature_checks:
+        summary["temperature_checks"] = temperature_checks
     with (path / "summary.json").open("w", encoding="utf-8") as file:
         json.dump(summary, file, ensure_ascii=False, indent=2, allow_nan=False)
         file.write("\n")

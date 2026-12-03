@@ -9,7 +9,8 @@ import numpy as np
 import pytest
 
 from htgr_lite.__main__ import main
-from htgr_lite.minilite.deck import DEFAULT_DECK, Deck
+from htgr_lite.minilite.core import Heat
+from htgr_lite.minilite.deck import DEFAULT_DECK, Deck, Signal
 from htgr_lite.minilite.sim import Simulation
 
 
@@ -92,6 +93,47 @@ def test_blowdown_and_replacement_have_separate_mass_energy_ledgers():
     assert abs(sim.balances()["energy_error_J"]) < 1
 
 
+def test_s3_shutdown_preserves_the_ramp_and_interpolates_positive_times_loglog():
+    deck = Deck()
+    signal = deck.signals["shutdown-dcc"]
+    for case in ("s3", "s3-air", "s3-pressure"):
+        assert deck.case(case)["shutdown"] == "shutdown-dcc"
+    assert deck.case("s1")["shutdown"] == "shutdown"
+    assert signal.at(0) == 1.0
+    assert signal.at(5) == pytest.approx((1.0 + 0.065) / 2)
+    assert signal.at(10) == 0.065
+    assert signal.at(600) == pytest.approx(np.sqrt(0.038 * 0.015))
+    np.testing.assert_allclose([signal.at(t) for t in signal.times], signal.values, rtol=1e-14)
+    assert signal.at(2 * signal.times[-1]) == signal.values[-1]
+    with pytest.raises(ValueError, match="positive values"):
+        Signal.read({"t_s": (0, 10, 20), "values": (1, 0.1, 0), "mode": "loglog"})
+
+
+def test_srdc10_uses_report_boundaries_and_block_conductivity():
+    sim, rows = run("s3", 30)
+    assert sim.events == {"sg_isolated": 0, "scram": 20}
+    assert sim.release_cell == sim.loop.cells["110"][0]
+    assert rows[1]["vent_kg_s"] > 0
+    assert rows[-1]["primary_flow_kg_s"] == 0
+    assert rows[-1]["sg_W"] == 0
+    assert all(row["gas"] == "helium" for row in rows)
+    assert sim.core.duct_fraction == pytest.approx(0.4136671345)
+    heat = Heat(sim.size)
+    sim.core._vessel_heat(heat, sim.temperature, sim._fluid(), np.zeros(len(sim.loop.names)),
+                          sim.gas, sim.pressure)
+    barrel, wall = np.nonzero(sim.core.vessel_overlap)
+    assert np.all(heat.matrix[sim.core.barrel[barrel], sim.core.vessel_grid[wall, 0]] < 0)
+
+    model = sim.core.model
+    reflector_outer = model.ring_bounds["permanent_reflector"][1]
+    barrel_inner = model.ring_bounds["core_barrel"][0]
+    assert barrel_inner - reflector_outer == pytest.approx(0.0035)
+    temperature, pressure = 900.0, 100000.0
+    radial, _ = model.unit_cell_conductivities(model.by_label["hot"], temperature, sim.gas, pressure)
+    assert radial == pytest.approx(22.33, abs=0.01)
+    assert model.radial_gap_conductivity(radial, temperature, sim.gas, pressure) == pytest.approx(18.50, abs=0.01)
+
+
 def test_relief_valve_reseats_at_the_lower_threshold():
     deck = Deck()
     deck.cards["case"]["s0-loop"]["relief"] = True
@@ -126,6 +168,26 @@ def test_relief_valve_stops_venting_at_the_closing_pressure_for_any_step():
     assert vented[1] == pytest.approx(vented[0], rel=0.02)
 
 
+def test_relief_opens_at_pressure_threshold_inside_a_step():
+    deck = Deck()
+    deck.cards["case"]["s0-loop"].update(relief=True, isolate_s=0)
+    release = deck.one("release")
+    release.update(open_Pa=6340000, close_Pa=6000000)
+    sim, rows = run("s0-loop", 1, dt=1, deck=deck)
+    opened = sim.events["relief_opened"][0]
+    assert 0 < opened < 1
+    event = next(row for row in rows if row["time_s"] == opened)
+    assert event["pressure_Pa"] == pytest.approx(release["open_Pa"], abs=0.1)
+    assert event["vented_kg"] == 0
+    assert rows[-1]["vented_kg"] > 0
+
+    direct_step = Simulation(deck, "s0-loop")
+    direct_step.step(1)
+    assert direct_step.t == 1
+    assert direct_step.vented == pytest.approx(sim.vented)
+    assert abs(direct_step.balances()["mass_error_kg"]) < 1e-8
+
+
 def test_cell_masses_follow_one_system_pressure():
     sim, _ = run("s1", 30)
     gas = sim.temperature[sim.gas_cells]
@@ -139,7 +201,9 @@ def test_cell_masses_follow_one_system_pressure():
 
 
 def test_open_core_keeps_the_prescribed_pressure_after_flow_stops():
-    _, rows = run("s3-pressure", 40)
+    sim, rows = run("s3-pressure", 40)
+    assert sim.events["scram"] == 30
+    assert rows[0]["pressure_Pa"] == pytest.approx(6390000)
     assert rows[-1]["primary_flow_kg_s"] == 0
     assert rows[-1]["pressure_Pa"] == pytest.approx(100000, abs=0.01)
 
@@ -198,14 +262,14 @@ def test_default_closed_loop_matches_the_steady_nodal_diagram(tmp_path: Path):
     assert len(sim.loop.names) == 79
     assert len(sim.state_names) == 229
     assert sim.stagnant_comparison_volume == pytest.approx(42.5)
-    assert sim.record["inventory_kg"] == pytest.approx(2304.615, abs=0.01)
+    assert sim.record["inventory_kg"] == pytest.approx(2305.028, abs=0.01)
     assert sim.record["comparison_stagnant_kg"] == pytest.approx(243.6276, abs=0.01)
     assert sim.record["pressure.230.Pa"] == pytest.approx(6337300.0)
-    assert sim.record["pressure.150.Pa"] == pytest.approx(6371988.1169, abs=1.0)
-    assert sim.record["device.100.inlet_Pa"] == pytest.approx(6288658.374, abs=1.0)
-    assert sim.record["device.100.outlet_Pa"] == pytest.approx(6380560.382, abs=1.0)
-    assert sim.record["core_flow.210.inlet_kg_s"] == pytest.approx(2.1440583, abs=1e-5)
-    assert sim.record["fuel_center_K"] == pytest.approx(1118.9399, abs=0.01)
+    assert sim.record["pressure.150.Pa"] == pytest.approx(6371970.7508, abs=1.0)
+    assert sim.record["device.100.inlet_Pa"] == pytest.approx(6288660.038, abs=1.0)
+    assert sim.record["device.100.outlet_Pa"] == pytest.approx(6380539.839, abs=1.0)
+    assert sim.record["core_flow.210.inlet_kg_s"] == pytest.approx(2.1440820, abs=1e-5)
+    assert sim.record["fuel_center_K"] == pytest.approx(1118.6255, abs=0.01)
     assert sim.core.vessel_grid.shape == (5, 1)
     assert {part.name: part.cells.shape for part in sim.structures} == {
         "HS-11": (2, 4), "HS-13": (3, 3), "HS-07_upper": (1, 3), "HS-07_lower": (1, 3)}
@@ -229,6 +293,7 @@ def test_default_closed_loop_matches_the_steady_nodal_diagram(tmp_path: Path):
     assert geo["sg_model"] == "SG-0"
     assert geo["rccs_boundary_node"] == "930"
     assert geo["rccs_fixed_boundary_K"] == 303.15
+    assert geo["riser_duct_coverage_fraction"] == pytest.approx(0.4136671345)
     assert geo["comparison_stagnant_volumes_m3"] == {"barrel_rpv_gap": 19.6, "uptps_upper_space": 22.9}
 
 
@@ -288,9 +353,9 @@ def test_geometry_change_changes_churchill_and_core_heat_transfer(tmp_path: Path
         pytest.fail("Average channel card 200 not found")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     changed = Simulation(Deck(path), "s0")
-    assert base.record["primary_friction_Pa"] == pytest.approx(18671.88, abs=0.1)
-    assert changed.record["primary_friction_Pa"] == pytest.approx(20911.23, abs=0.1)
-    assert changed.rates["core_average_UA_W_K"] == pytest.approx(6400807., abs=10.)
+    assert base.record["primary_friction_Pa"] == pytest.approx(18664.59, abs=0.1)
+    assert changed.record["primary_friction_Pa"] == pytest.approx(20903.15, abs=0.1)
+    assert changed.rates["core_average_UA_W_K"] == pytest.approx(6400342.1, abs=10.)
 
 
 def test_coolant_and_solid_properties_are_used_in_a_timestep():
@@ -324,4 +389,7 @@ assert main(['s3', '--end', '0.2']) == 0
 assert not {'config', 'models', 'physics', 'solvers', 'yaml'} & sys.modules.keys()
 """
     subprocess.run([sys.executable, "-E", "-c", check, str(tmp_path)], cwd=tmp_path, check=True)
-    assert (target / "outputs" / "s3" / "summary.json").is_file()
+    summary = json.loads((target / "outputs" / "s3" / "summary.json").read_text(encoding="utf-8"))
+    check = summary["temperature_checks"]["fuel_center_K"]
+    assert check["limit_K"] == 1873.15
+    assert check["margin_K"] == pytest.approx(1873.15 - summary["peaks"]["fuel_center_K"]["value"])
