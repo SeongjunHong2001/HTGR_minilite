@@ -1,5 +1,6 @@
 import json
 from dataclasses import replace
+from io import StringIO
 from pathlib import Path
 import shutil
 import subprocess
@@ -8,9 +9,11 @@ import sys
 import numpy as np
 import pytest
 
-from htgr_lite.__main__ import main
+from htgr_lite.__main__ import main, write_geometry
+from htgr_lite.core_cutaway import core_tracks, radial_cells, track_layout
 from htgr_lite.minilite.core import Heat
 from htgr_lite.minilite.deck import DEFAULT_DECK, Deck, Signal
+from htgr_lite.minilite.loop import CellPressureConvergenceError, GRAVITY
 from htgr_lite.minilite.sim import Simulation
 
 
@@ -200,6 +203,81 @@ def test_cell_masses_follow_one_system_pressure():
     assert abs(sim.balances()["energy_error_J"]) < 1
 
 
+def test_cell_pressure_resolves_hydrostatic_head_and_preserves_inventory():
+    sim = Simulation(Deck(), "s1", cell_pressure=True)
+    loop = sim.loop
+    temperature = np.full(len(loop.names), 600.)
+    equilibrium = sim.cell_pressure.solve(sim.gas, temperature, sim.hydraulic_state.pressure,
+                                          np.zeros_like(sim.face_flow), main_flow=0.,
+                                          reference_pressure=sim.initial_pressure)
+    bottom, top = np.argmin(loop.z), np.argmax(loop.z)
+    expected_ratio = np.exp(GRAVITY * (loop.z[top] - loop.z[bottom]) / (sim.gas.r * temperature[0]))
+    assert equilibrium.pressure[bottom] / equilibrium.pressure[top] == pytest.approx(expected_ratio, rel=1e-8)
+    assert np.max(abs(equilibrium.faces)) < 1e-4
+
+    initial_mass = sim.mass
+    for row in sim.run(0.4):
+        phase = sim.hydraulic_state
+        reconstructed = phase.pressure * loop.volume / (sim.gas.r * sim.temperature[sim.gas_cells])
+        np.testing.assert_allclose(phase.mass, reconstructed, rtol=3e-9)
+        assert np.ptp(phase.pressure) > 1e4
+        assert row["junction.J01.kg_s"] == pytest.approx(loop.rated_flow * (1 - row["time_s"] / 30))
+    assert sim.mass == pytest.approx(initial_mass, abs=1e-8)
+    assert sim.balances()["cell_mass_error_kg_s"] < 2e-9
+    assert sim.balances()["face_momentum_error_Pa"] < 2e-4
+    assert sim.balances()["step_energy_error_fraction"] < 1e-8
+
+
+def test_cell_pressure_drives_relief_opening_reseat_and_discharge():
+    deck = Deck()
+    deck.one("release").update(open_Pa=6430500., close_Pa=6429000.)
+    sim = Simulation(deck, "s2", cell_pressure=True)
+    rows, temperatures = {}, {}
+    for row in sim.run(1.7, 0.2):
+        rows[row["time_s"]] = row
+        temperatures[row["time_s"]] = sim.temperature[sim.release_cell]
+    opened, = sim.events["relief_opened"]
+    closed, = sim.events["relief_closed"]
+    assert 0 < opened < closed < 1.7
+    assert rows[opened]["pressure_Pa"] < sim.relief_open
+    assert rows[opened]["pressure.110.Pa"] == pytest.approx(sim.relief_open, abs=0.1)
+    assert rows[closed]["relief_inlet_Pa"] == pytest.approx(sim.relief_close, abs=0.1)
+    expected = sim.relief_area * sim.gas.mass_flux(rows[closed]["pressure.110.Pa"], temperatures[closed], sim.relief_back)
+    assert rows[closed]["vent_kg_s"] == pytest.approx(expected, rel=1e-8)
+    assert rows[1.7]["vented_kg"] == pytest.approx(rows[closed]["vented_kg"])
+    assert abs(sim.balances()["mass_error_kg"]) < 1e-8
+
+
+def test_cell_pressure_retries_an_unconverged_step_without_committing_it(monkeypatch):
+    sim = Simulation(Deck(), "s1", cell_pressure=True)
+    solve = sim._step_solution
+
+    def limit_step(end, pressure_factor):
+        if end - sim.t > 0.06:
+            raise CellPressureConvergenceError("test time-step limit")
+        return solve(end, pressure_factor)
+
+    monkeypatch.setattr(sim, "_step_solution", limit_step)
+    rows = list(sim.run(0.1, 0.1))
+    assert [row["time_s"] for row in rows] == pytest.approx([0., 0.05, 0.1])
+    assert sim.steps == 2
+    assert sim.balances()["cell_pressure_step_retries"] == 1
+    assert abs(sim.balances()["mass_error_kg"]) < 1e-8
+
+
+def test_cli_cell_pressure_exports_cell_values_to_history_and_properties(tmp_path: Path):
+    assert main(["s1b", "--cell-pressure", "--end", "0.1", "--output", str(tmp_path)]) == 0
+    path = tmp_path / "s1b"
+    geometry = json.loads((path / "geometry.json").read_text(encoding="utf-8"))
+    summary = json.loads((path / "summary.json").read_text(encoding="utf-8"))
+    assert geometry["pressure_model"] == "cell"
+    fields = (path / "history.csv").read_text(encoding="utf-8").splitlines()[0].split(",")
+    assert {"pressure.110.Pa", "pressure.150.Pa", "device.350.opening"} <= set(fields)
+    properties = (path / "properties.csv").read_text(encoding="utf-8").splitlines()
+    coolant = next(line.split(",") for line in properties if line.startswith("final,110,"))
+    assert float(coolant[4]) == summary["final"]["pressure.110.Pa"]
+
+
 def test_open_core_keeps_the_prescribed_pressure_after_flow_stops():
     sim, rows = run("s3-pressure", 40)
     assert sim.events["scram"] == 30
@@ -212,8 +290,16 @@ def test_cli_writes_history_summary_and_cell_temperatures(tmp_path: Path):
     assert main(["s0", "--end", "0.2", "--output", str(tmp_path)]) == 0
     path = tmp_path / "s0"
     assert {file.name for file in path.iterdir()} == {
-        "history.csv", "summary.json", "temperatures.csv", "geometry.json", "properties.csv"}
-    assert "T_K.200.17" in (path / "temperatures.csv").read_text(encoding="utf-8")
+        "history.csv", "summary.json", "temperatures.csv", "geometry.json", "properties.csv", "cell_history.npz"}
+    time = np.loadtxt(path / "history.csv", delimiter=",", skiprows=1, usecols=0)
+    snapshots = np.genfromtxt(path / "temperatures.csv", delimiter=",", names=True, dtype=None, encoding="utf-8")
+    with np.load(path / "cell_history.npz") as history:
+        assert "T_K.200.17" in history["names"]
+        np.testing.assert_array_equal(history["time_s"], time)
+        np.testing.assert_array_equal(history["names"], snapshots["state"])
+        assert history["temperature_K"].shape == (len(time), len(snapshots))
+        np.testing.assert_array_equal(history["temperature_K"][[0, -1]],
+                                      [snapshots["initial_K"], snapshots["final_K"]])
 
 
 def test_card_hydraulic_mesh_connections_and_storage():
@@ -328,12 +414,38 @@ def test_feature_matrix_exports_rpv_radial_cells_and_rccs_air(tmp_path: Path):
     geo = json.loads((path / "geometry.json").read_text(encoding="utf-8"))
     assert len(geo["vessel_radial_faces_m"]) == 5
     assert len(geo["vessel_elevations_m"]) == 6
+    assert geo["vessel_extensions"]["HS-07_lower"]["elevations_m"] == pytest.approx([0.0, 0.85])
+    assert geo["vessel_extensions"]["HS-07_upper"]["elevations_m"] == pytest.approx([13.59, 17.4563])
+    assert all(len(section["radial_faces_m"]) == 4 for section in geo["vessel_extensions"].values())
     temperatures = (path / "temperatures.csv").read_text(encoding="utf-8").splitlines()
     assert sum(row.startswith("T_K.HS-07.") for row in temperatures) == 20
     assert any(row.startswith("T_K.HS-07.5.4,") for row in temperatures)
     final = json.loads((path / "summary.json").read_text(encoding="utf-8"))["final"]
     assert final["rccs_air_kg_s"] > 0
     assert final["rccs_air_out_K"] > Deck().one("rccs")["ambient_K"]
+
+
+@pytest.mark.parametrize("case, bypass_count", [("s2", 6), ("s3", 1)])
+def test_cutaway_maps_compacts_blocks_and_flow_paths_to_solver_cells(case, bypass_count):
+    sim = Simulation(Deck(), case)
+    file = StringIO()
+    write_geometry(file, sim)
+    geometry = json.loads(file.getvalue())
+    groups = core_tracks(geometry, geometry["core_axial_materials"])
+    for name, role in (("Average · 200", "average"), ("Hot · 210", "hot")):
+        compact, block, coolant = (track.cells for track in groups[name])
+        assert [cell.z for cell in compact] == [cell.z for cell in block[3:13]]
+        assert [cell.z for cell in block] == [cell.z for cell in coolant]
+        assert [cell.state for cell in compact] == [f"T_K.core.{role}.fuel.{i}" for i in range(1, 11)]
+    assert len(groups["Bypass"]) == bypass_count
+    assert all(len(track.cells) == 17 for track in groups["Bypass"])
+    assert len(groups["Riser · 140"][0].cells) == 5
+    cells, ports, _, _ = track_layout(groups, geometry)
+    assert ports["200"][0][2] > ports["200"][1][2]
+    assert ports["140"][0][2] < ports["140"][1][2]
+    assembly = list(radial_cells(geometry, groups["Average · 200"][1].cells))
+    assert all(cell.state in sim.state_names for cell, _ in [*assembly, *cells])
+    assert sum(cell.state.startswith("T_K.HS-07") for cell, _ in assembly) == 11
 
 
 def test_geometry_change_changes_churchill_and_core_heat_transfer(tmp_path: Path):

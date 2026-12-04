@@ -358,17 +358,18 @@ class CoreGrid:
         gap_h = gas.conductivity(pressure, temperature) / self.gap + 4 * STEFAN_BOLTZMANN * emissivity * temperature**3
         return (self.pitch + self.gap) / (self.pitch / block_k + 1 / gap_h)
 
-    def add_conduction(self, heat, cells, t, gas, p):
+    def add_conduction(self, heat, cells, t, gas, p, column_pressure=None):
         blocks, block_k = {}, {}
         for col in self.columns:
             fs = cells[self.slices[(col.label, "fuel")]]
             bs = cells[self.slices[(col.label, "block")]]
             tb, tf = t[bs], t[fs]
-            heat.link(fs, bs[col.fuel], self.fuel_block_conductance(col, tf, tb[col.fuel], gas, p))
+            fuel_p = p if column_pressure is None else column_pressure[col.label][col.fuel]
+            heat.link(fs, bs[col.fuel], self.fuel_block_conductance(col, tf, tb[col.fuel], gas, fuel_p))
             k = np.array([self.props.conductivity(m, x) for m, x in zip(col.material, tb)])
             axial_k_area = k * col.A_axial
             if self.effective_block_conduction:
-                radial_k, axial_k = self.unit_cell_conductivities(col, tb[col.fuel], gas, p)
+                radial_k, axial_k = self.unit_cell_conductivities(col, tb[col.fuel], gas, fuel_p)
                 k[col.fuel] = radial_k
                 axial_k_area[col.fuel] = axial_k * col.block_area
             blocks[col.label], block_k[col.label] = bs, k
@@ -381,7 +382,8 @@ class CoreGrid:
             gap = STEFAN_BOLTZMANN * effective_emissivity(EMISSIVITY, EMISSIVITY, 1.) * (
                 (ta + th) * (ta**2 + th**2))
             if not self.open_bypass_gaps:
-                gap += gas.conductivity(p, (ta + th) / 2) / self.gap
+                gap_p = p if column_pressure is None else (column_pressure["average"][f] + column_pressure["hot"][f]) / 2
+                gap += gas.conductivity(gap_p, (ta + th) / 2) / self.gap
             resistance = self.pitch / 2 * (1 / block_k["average"][f] + 1 / block_k["hot"][f]) + 1 / gap
             area = self.neighbors * self.pitch * self.dz[f] / sqrt(3.)
             heat.link(avg[f], hot[f], area / resistance)
@@ -391,13 +393,15 @@ class CoreGrid:
                   for name, cell in ring.items()}
         k_radial_ring = k_ring.copy()
         k_radial_average = block_k["average"]
+        radial_p = p if column_pressure is None else column_pressure["average"]
         if self.effective_block_conduction:
             exchangeable = self.by_label["average"].exchangeable
             k_radial_average = k_radial_average.copy()
             k_radial_average[exchangeable] = self.radial_gap_conductivity(
-                k_radial_average[exchangeable], t[avg[exchangeable]], gas, p)
+                k_radial_average[exchangeable], t[avg[exchangeable]], gas,
+                radial_p if column_pressure is None else radial_p[exchangeable])
             for name in ("inner_reflector", "outer_reflector"):
-                k_radial_ring[name] = self.radial_gap_conductivity(k_ring[name], t[ring[name]], gas, p)
+                k_radial_ring[name] = self.radial_gap_conductivity(k_ring[name], t[ring[name]], gas, radial_p)
         mid = {name: (lo + hi) / 2 for name, (lo, hi) in self.ring_bounds.items()}
         r_avg = (self.fuel_ri + self.fuel_ro) / 2
 
@@ -416,7 +420,7 @@ class CoreGrid:
         eps = effective_emissivity(EMISSIVITY, EMISSIVITY, ri / ro)
         h = 4 * STEFAN_BOLTZMANN * eps * tm**3
         if not self.open_bypass_gaps:
-            h += gas.conductivity(p, tm) / (ro - ri)
+            h += gas.conductivity(radial_p, tm) / (ro - ri)
         resistance = shell(mid[a], ri, k_ring[a]) + 1 / (2 * pi * ri * self.dz * h) + shell(mid[b], ro, k_ring[b])
         heat.link(ring[a], ring[b], 1 / resistance)
         for name, (lo, hi) in self.ring_bounds.items():
@@ -507,7 +511,9 @@ class Core:
 
     def add_heat(self, heat, old, power, state, flow, gas, pressure):
         solid = self.model
-        solid.add_conduction(heat, self.cells, old, gas, pressure)
+        column_pressure = ({col.label: pressure[self.loop.cells[self.geometry.channels[col.label]]]
+                            for col in solid.columns} if np.ndim(pressure) else None)
+        solid.add_conduction(heat, self.cells, old, gas, pressure, column_pressure)
         diagnostics = {}
         for column in solid.columns:
             label = column.label
@@ -556,15 +562,17 @@ class Core:
         heat.link(barrel[i], riser[j], ua)
 
         riser_path = h * (2 * pi * self.gap_radius * self.vessel_dz)
+        riser_pressure = pressure[riser] if np.ndim(pressure) else pressure
         gap_path = gap_conductance(gas, self.gap_radius, self.gap_b[1], self.vessel_dz,
-                                   old[riser], old[vessel], pressure)
+                                   old[riser], old[vessel], riser_pressure)
         wall_k = self.props.conductivity("pressure_vessel")
         shell = 2 * pi * wall_k * self.vessel_dz
         radial = grid.shape[1] > 1
         inner_resistance = log(self.vessel_radial_centers[0] / self.ri) / shell if radial else 0.0
         heat.link(riser, vessel, 1 / ((1 / riser_path + 1 / gap_path) / self.duct_fraction + inner_resistance))
         if self.duct_fraction < 1:
-            direct = gap_conductance(gas, *self.gap_b, self.model.dz[i], old[barrel[i]], old[vessel[j]], pressure)
+            gap_pressure = riser_pressure[j] if np.ndim(riser_pressure) else riser_pressure
+            direct = gap_conductance(gas, *self.gap_b, self.model.dz[i], old[barrel[i]], old[vessel[j]], gap_pressure)
             ua = overlap[i, j] * (1 - self.duct_fraction) / (1 / direct + 1 / barrel_wall[i])
             if radial:
                 ua = 1 / (1 / ua + inner_resistance[j])
@@ -599,7 +607,8 @@ class Core:
         for col in solid.columns:
             f = t[solid.slices[(col.label, "fuel")]]
             b = t[solid.slices[(col.label, "block")]][col.fuel]
-            q = solid.fuel_block_conductance(col, f, b, gas, pressure) * (f - b)
+            local_p = pressure[self.loop.cells[self.geometry.channels[col.label]][col.fuel]] if np.ndim(pressure) else pressure
+            q = solid.fuel_block_conductance(col, f, b, gas, local_p) * (f - b)
             k = self.props.conductivity("fuel_compact", f)
             peak = max(peak, float(np.max(f + q / (8 * pi * k * col.N_f * col.dz[col.fuel]))))
         return peak
@@ -742,6 +751,7 @@ class Structure:
         center = (faces[:-1] + faces[1:]) / 2
         self.axial_area = None
         if card["shape"] == "cylinder":
+            self.radial_faces = faces
             length = card["L"] / n
             self.half_in = np.log(center / faces[:-1]) / (2 * pi * length)
             self.half_out = np.log(faces[1:] / center) / (2 * pi * length)

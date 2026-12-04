@@ -1,11 +1,14 @@
 """헬륨 유로 카드, 냉각재 물성, 루프 운동량과 엔탈피 수송."""
 
 from collections import deque
+from dataclasses import dataclass
 from math import pi, sqrt
 
 import numpy as np
 from scipy.interpolate import CubicHermiteSpline, PchipInterpolator
 from scipy.optimize import brentq
+from scipy.sparse import bmat, csc_matrix, diags
+from scipy.sparse.linalg import spsolve
 
 from .deck import node_id, number
 
@@ -573,6 +576,169 @@ class NodalPressure:
         inlet = pressure[a] + density[a] * GRAVITY * (loop.z[a] - loop.z_out[a])
         outlet = pressure[b] + density[b] * GRAVITY * (loop.z[b] - loop.z_in[b])
         return pressure, float(inlet), float(outlet)
+
+
+@dataclass(frozen=True)
+class HydraulicState:
+    pressure: np.ndarray
+    faces: np.ndarray
+    mass: np.ndarray
+    release: float
+    momentum_error: float
+
+
+class CellPressureConvergenceError(FloatingPointError):
+    pass
+
+
+class CellPressure:
+    """Implicit helium inventory and face momentum on the complete closed-loop graph."""
+
+    def __init__(self, deck, loop, density, viscosity, release_cell):
+        self.loop = loop
+        self.release_cell = release_cell
+        self.reference = node_id(deck.one("plant")["pressure_ref_node"])
+        self.reference_cell, = loop.cells[self.reference]
+        self.ends = ends = np.stack((loop.left, loop.right))
+        n, m = len(loop.names), len(loop.left)
+        self.incidence = csc_matrix((np.repeat((-1., 1.), m), (ends.ravel(), np.tile(np.arange(m), 2))),
+                                    shape=(n, m))
+        junctions = {name: edge for name, _, _, _, edge in loop.active_connections}
+        self.main_edge = junctions[loop.geometry.pump_junction]
+        self.scs_edge = next((edge for _, _, _, kind, edge in loop.active_connections if kind == "scs_back"), None)
+        pipe = loop.diameter[ends] > 0
+        self.area = np.where(pipe, loop.area[ends], 1.)
+        self.diameter = np.where(pipe, loop.diameter[ends], 1.)
+        self.length = np.where(pipe, loop.length[ends] / 2, 0.)
+        self.phi = loop.phi[ends]
+        self.inertia = (self.length / self.area).sum(axis=0)
+        z_face = (loop.z_out[loop.left] + loop.z_in[loop.right]) / 2
+        self.dz = np.stack((z_face - loop.z[loop.left], loop.z[loop.right] - z_face))
+
+        # Use the deck's calibrated non-core form losses. Calibrate each core
+        # path against a common plenum drop at its specified rated share.
+        self.form = np.zeros(m)
+        for name, (cell, coefficient) in loop.loss_sections.items():
+            if name != "core":
+                edges = (loop.left == cell) & (loop.main_route > 0)
+                if not edges.any():
+                    raise ValueError(f"No outgoing primary face for loss {name}")
+                self.form[edges] += coefficient
+        rated = loop.rated_flow * loop.main_route
+        friction = self.friction(rated, density, viscosity).sum(axis=0)
+        gravity = GRAVITY * (density[ends] * self.dz).sum(axis=0)
+        paths = [loop.core_edge_channel == k for k in range(len(loop.core_cells))]
+        path_drop = np.array([(friction[path] + gravity[path]).sum() for path in paths])
+        target = number(loop.loss_cards["core"], "dp") + np.average(
+            [gravity[path].sum() for path in paths], weights=loop.rated_core_flow)
+        head = max(target, float(path_drop.max()))
+        for path, drop in zip(paths, path_drop, strict=True):
+            edge, = np.flatnonzero(path & loop.core_exit_edges)
+            self.form[edge] += (head - drop) * density[loop.left[edge]] / rated[edge]**2
+
+    def friction(self, flow, density, viscosity):
+        return friction_dp(flow, density[self.ends], viscosity[self.ends], self.length, self.diameter, self.area,
+                           roughness=self.loop.roughness, phi_s=self.phi)
+
+    def device_ports(self, state, density, viscosity, edge):
+        """Pressure at the two ports of a collapsed zero-volume device chain."""
+        q = state.faces[edge]
+        cells = self.ends[:, edge]
+        point_drop = self.form[edge] * q * abs(q) / density[cells[0]]
+        half = friction_dp(q, density[cells], viscosity[cells], self.length[:, edge], self.diameter[:, edge],
+                           self.area[:, edge], roughness=self.loop.roughness, phi_s=self.phi[:, edge])
+        half += GRAVITY * density[cells] * self.dz[:, edge]
+        return float(state.pressure[cells[0]] - half[0] - point_drop), float(state.pressure[cells[1]] + half[1])
+
+    def solve(self, gas, temperature, pressure, faces, *, old=None, dt=None, main_flow=None, scs_flow=0.,
+              pump_head=None, valve_loss=0., release_area=0., back_pressure=0., reference_pressure=None):
+        """Solve continuity, EOS and momentum at a fixed end-of-step gas temperature."""
+        pressure, faces = pressure.copy(), faces.copy()
+        weights = self.loop.volume / (gas.r * temperature)
+        viscosity = gas.viscosity(pressure, temperature)
+        fixed = {}
+        if main_flow is not None:
+            fixed[self.main_edge] = main_flow
+        if self.scs_edge is not None:
+            fixed[self.scs_edge] = scs_flow
+        form = self.form.copy()
+        form[self.main_edge] += valve_loss
+        fixed_edges = list(fixed)
+        fixed_values = np.asarray(list(fixed.values()))
+        faces[fixed_edges] = fixed_values
+        incidence = self.incidence
+        q_to_mass = (-incidence).tolil()
+        p_to_momentum = incidence.T.tolil()
+        p_to_momentum[fixed_edges, :] = 0.
+        if old is None:
+            q_to_mass[self.reference_cell, :] = 0.
+        inertia = self.inertia / dt if old is not None else np.zeros_like(faces)
+        old_flow = old.faces if old is not None else faces.copy()
+        release_cell = self.release_cell
+
+        def losses(q, density):
+            drop = (self.friction(q, density, viscosity).sum(axis=0)
+                    + form / density[self.loop.left] * q * abs(q))
+            if pump_head is not None:
+                drop[self.main_edge] -= pump_head(q[self.main_edge], density[self.loop.left[self.main_edge]])
+            return drop
+
+        def vent(p):
+            return release_area * gas.mass_flux(p, temperature[release_cell], back_pressure) if release_area else 0.
+
+        def residual(p, q):
+            density = p / (gas.r * temperature)
+            mass = p * weights
+            release = vent(p[release_cell])
+            continuity = -(incidence @ q)
+            if old is None:
+                continuity[self.reference_cell] = np.average(p, weights=weights) - reference_pressure
+            else:
+                continuity += (mass - old.mass) / dt
+                continuity[release_cell] += release
+            momentum = (incidence.T @ p + inertia * (q - old_flow) + losses(q, density)
+                        + GRAVITY * (density[self.ends] * self.dz).sum(axis=0))
+            momentum[fixed_edges] = q[fixed_edges] - fixed_values
+            return continuity, momentum, mass, release, density
+
+        mass_tolerance, pressure_tolerance = 2e-9, 2e-4
+
+        def error(continuity, momentum):
+            if old is None:
+                continuity = continuity.copy()
+                continuity[self.reference_cell] *= mass_tolerance / pressure_tolerance
+            return max(np.max(abs(continuity)) / mass_tolerance, np.max(abs(momentum)) / pressure_tolerance)
+
+        for _ in range(32):
+            continuity, momentum, mass, release, density = residual(pressure, faces)
+            residual_size = error(continuity, momentum)
+            if residual_size <= 1.:
+                return HydraulicState(pressure, faces, mass, release, float(np.max(abs(momentum))))
+
+            diagonal = weights / dt if old is not None else np.zeros_like(weights)
+            if release_area:
+                p = pressure[release_cell]
+                diagonal[release_cell] += (vent(p + 1.) - vent(p - 1.)) / 2
+            p_to_mass = diags(diagonal, format="lil")
+            if old is None:
+                p_to_mass[self.reference_cell, :] = weights / weights.sum()
+            perturbation = 1e-5 * np.maximum(1., abs(faces))
+            slope = inertia + (losses(faces + perturbation, density) - losses(faces - perturbation, density)) / (2 * perturbation)
+            slope[fixed_edges] = 1.
+            jacobian = bmat([[p_to_mass, q_to_mass], [p_to_momentum, diags(slope)]], format="csc")
+            dp, dq = np.split(spsolve(jacobian, -np.r_[continuity, momentum]), [len(pressure)])
+            if not (np.isfinite(dp).all() and np.isfinite(dq).all()):
+                break
+            scale = 1.
+            for _ in range(15):
+                next_pressure, next_faces = pressure + scale * dp, faces + scale * dq
+                if min(next_pressure) > 0 and error(*residual(next_pressure, next_faces)[:2]) < residual_size:
+                    pressure, faces = next_pressure, next_faces
+                    break
+                scale /= 2
+            else:
+                break
+        raise CellPressureConvergenceError(f"Cell pressure momentum/continuity solve failed (scaled residual {residual_size:.3g})")
 
 
 class ParallelCore:
