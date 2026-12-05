@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 from math import cos, isfinite, pi
 from pathlib import Path
+import hashlib
+import json
 import re
 import shlex
 
@@ -98,6 +100,16 @@ class Deck:
             self.cards[kind][name] = fields
             self.order.append((kind, name))
         self.signals = {name: Signal.read(fields) for name, fields in self.cards["signal"].items()}
+
+    def model_input_sha256(self, case):
+        """Identify model cards independently of the pressure solver and output paths."""
+        cards = {kind: list(group.items()) for kind, group in self.cards.items()
+                 if kind not in ("case", "signal") and group}
+        cards["signal"] = {case[k]: self.cards["signal"][case[k]]
+                           for k in ("power", "flow", "pressure", "shutdown", "break", "scs") if k in case}
+        encoded = json.dumps(cards, sort_keys=True, separators=(",", ":"), allow_nan=False,
+                             default=lambda value: np.asarray(value).tolist())
+        return hashlib.sha256(encoded.encode()).hexdigest()
 
     def one(self, kind):
         if len(self.cards[kind]) != 1:

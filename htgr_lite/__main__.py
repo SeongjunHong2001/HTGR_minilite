@@ -53,7 +53,7 @@ def write_geometry(file, sim):
     if sim.slsv:
         devices.extend(("410", "420"))
     data = dict(
-        source=str(geo.path.resolve()),
+        source=str(geo.path.resolve()), model_input_sha256=getattr(sim, "model_input_sha256", None),
         hydraulic_nodes=nodes, original_junctions=geo.junctions,
         active_connections=[dict(id=name, upstream=a, downstream=b, model=kind)
                             for name, a, b, kind, _ in loop.active_connections],

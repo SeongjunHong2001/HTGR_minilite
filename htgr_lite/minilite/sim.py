@@ -39,6 +39,7 @@ class Simulation:
         if not isinstance(deck, Deck):
             deck = Deck(deck)
         self.case = deck.case(case)
+        self.model_input_sha256 = deck.model_input_sha256(self.case)
         cell_pressure = cell_pressure or self.case.get("cell_pressure", False)
         if cell_pressure:
             self.case["cell_pressure"] = True
@@ -664,7 +665,9 @@ class Simulation:
                 if self.use_relief:
                     end, solution = self._relief_crossing(end, solution, pressure_factor)
                 break
-            except CellPressureConvergenceError:
+            except (FloatingPointError, np.linalg.LinAlgError):
+                if self.cell_pressure is None:
+                    raise
                 step_limit = (end - self.t) / 2
                 if attempt == 24 or self.t + step_limit <= self.t:
                     raise

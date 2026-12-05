@@ -146,12 +146,14 @@ def test_s3_bypass_gas_exchanges_heat_only_with_adjacent_solids():
     assert len(sim.geometry.bypass_paths) == 6
     regions = {"fuel": np.concatenate([core.cells[model.slices[(col.label, "block")]] for col in model.columns])}
     regions.update({name: core.cells[model.slices[(name,)]] for name in model.rings})
-    allowed = ({"fuel"}, {"inner_reflector"}, {"outer_reflector"}, {"permanent_reflector", "core_barrel"})
+    expected = {"220.fuel_gap": {"fuel"}, "220.inner_gap": {"inner_reflector"},
+                "220.inner_rods": {"inner_reflector"}, "220.outer_gap": {"outer_reflector"},
+                "220.outer_rods": {"outer_reflector"}, "220.barrel_gap": {"permanent_reflector", "core_barrel"}}
     heat, *_ = sim._assemble(sim.last_step, np.zeros(len(loop.names)), sim._fluid())
     for path in sim.geometry.bypass_paths:
         gas = loop.cells[path]
         linked = {name for name, cells in regions.items() if np.any(heat.matrix[np.ix_(gas, cells)] != 0)}
-        assert linked in allowed, (path, linked)
+        assert linked == expected[path], (path, linked)
 
 
 def test_relief_valve_reseats_at_the_lower_threshold():
@@ -265,13 +267,14 @@ def test_cell_pressure_drives_relief_opening_reseat_and_discharge():
     assert abs(sim.balances()["mass_error_kg"]) < 1e-8
 
 
-def test_cell_pressure_retries_an_unconverged_step_without_committing_it(monkeypatch):
+@pytest.mark.parametrize("error", [CellPressureConvergenceError, FloatingPointError, np.linalg.LinAlgError])
+def test_cell_pressure_retries_an_unconverged_step_without_committing_it(monkeypatch, error):
     sim = Simulation(Deck(), "s1", cell_pressure=True)
     solve = sim._step_solution
 
     def limit_step(end, pressure_factor):
         if end - sim.t > 0.06:
-            raise CellPressureConvergenceError("test time-step limit")
+            raise error("test time-step limit")
         return solve(end, pressure_factor)
 
     monkeypatch.setattr(sim, "_step_solution", limit_step)
@@ -280,6 +283,21 @@ def test_cell_pressure_retries_an_unconverged_step_without_committing_it(monkeyp
     assert sim.steps == 2
     assert sim.balances()["cell_pressure_step_retries"] == 1
     assert abs(sim.balances()["mass_error_kg"]) < 1e-8
+
+
+def test_pressure_comparison_checks_model_cards_and_archived_topology():
+    from htgr_lite.plot_analysis import same_model
+
+    deck = Deck()
+    case = deck.case("s2")
+    signature = deck.model_input_sha256(case)
+    assert deck.model_input_sha256(dict(case, cell_pressure=True)) == signature
+    old = {"core_flow_paths": ["220.fuel_gap"]}
+    new = dict(old, model_input_sha256=signature)
+    assert same_model(old, new)
+    assert not same_model(old, {"core_flow_paths": ["220.fuel_gap_inner", "220.fuel_gap_outer"]})
+    deck.cards["bypass_path"]["fuel_gap"]["wall"] = "outer_reflector"
+    assert not same_model(new, dict(old, model_input_sha256=deck.model_input_sha256(case)))
 
 
 def test_cli_cell_pressure_exports_cell_values_to_history_and_properties(tmp_path: Path):
@@ -442,7 +460,7 @@ def test_feature_matrix_exports_rpv_radial_cells_and_rccs_air(tmp_path: Path):
     assert final["rccs_air_out_K"] > Deck().one("rccs")["ambient_K"]
 
 
-@pytest.mark.parametrize("case, bypass_count", [("s2", 6), ("s3", 1)])
+@pytest.mark.parametrize("case, bypass_count", [("s2", 6), ("s3", 6)])
 def test_cutaway_maps_compacts_blocks_and_flow_paths_to_solver_cells(case, bypass_count):
     sim = Simulation(Deck(), case)
     file = StringIO()

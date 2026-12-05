@@ -46,6 +46,19 @@ class Run:
         return cls(directory, time, values, summary, geometry)
 
 
+def same_model(a, b):
+    keys = ("hydraulic_nodes", "active_connections", "active_devices", "core_flow_paths",
+            "core_bypass_heat_targets", "core_axial_materials", "active_heat_structures",
+            "heat_structure_grid", "sg_model", "sg_area_m2", "vessel_radial_faces_m",
+            "core_fuel_volume_m3", "core_block_volume_m3", "core_fuel_ring_radii_m",
+            "upper_plenum_radiation", "upper_plenum_floor_convection")
+    if any(a[key] != b[key] for key in keys if key in a and key in b):
+        return False
+    # Older archives expose geometry but have no fingerprint of the original input.
+    left, right = a.get("model_input_sha256"), b.get("model_input_sha256")
+    return not (left and right) or left == right
+
+
 def events(run):
     timeline = {}
     for key, times in run.summary["events"].items():
@@ -263,7 +276,7 @@ def devices(baseline, coupled, unit):
 
 
 def solver_charts(baseline, coupled, unit):
-    fig = time_figure(("채택 시간 간격 (s)", "계통 내 헬륨 (kg)", "누적 질량 편차 (mg)"), unit)
+    fig = time_figure(("결과 저장 간격 (s)", "계통 내 헬륨 (kg)", "누적 질량 편차 (mg)"), unit)
     for run, title, color in ((baseline, "단일 압력", COLORS[0]), (coupled, "셀별 압력", COLORS[1])):
         dt = np.r_[np.nan, np.diff(run.time)]
         line(fig, 1, run, dt, title, unit, color, shape="vh")
@@ -401,7 +414,7 @@ def case_page(path, baseline, coupled):
         figures.append(("device", *equipment))
     figures.extend([
         ("axial", "축 방향 분포", "저장 시각을 선택하면 평균·고온·우회유로의 헬륨과 연료·블록 분포를 같은 셀 중심 고도로 볼 수 있다.", axial_charts(coupled, unit, early)),
-        ("solver", "시간 스텝과 질량수지", "채택 간격은 인접한 저장 시각의 차이다. 구간 경계, 사건 분할, 수렴 재시도가 반영된다. 질량 편차는 계통 재고와 누적 방출의 합에서 초기 재고를 뺀 값이다.",
+        ("solver", "저장 간격과 질량수지", "저장 간격은 인접한 결과 행 사이의 시간이다. 한 저장 구간에 여러 계산 스텝이 포함될 수 있다. 질량 편차는 계통 재고와 누적 방출의 합에서 초기 재고를 뺀 값이다.",
          solver_charts(baseline, coupled, unit)),
     ])
     page(path, f"{case.capitalize()} · {label}", "실선은 셀별 압력, 파선은 단일 압력이다. 축을 드래그해 확대하고 범례를 클릭해 항목을 선택할 수 있다.", intro, figures)
@@ -420,7 +433,10 @@ def main(argv=None):
         baseline = (args.baseline if (args.baseline / case / "summary.json").is_file() else args.archive) / case
         a, b = Run.load(baseline), Run.load(args.coupled / case)
         coupled_input = {k: v for k, v in b.summary["input"].items() if k != "cell_pressure"}
-        if a.summary["input"] != coupled_input or a.time[-1] != b.time[-1] or b.geometry.get("pressure_model") != "cell":
+        baseline_input = {k: v for k, v in a.summary["input"].items() if k != "cell_pressure"}
+        if (baseline_input != coupled_input or a.time[-1] != b.time[-1]
+                or a.geometry.get("pressure_model") == "cell" or b.geometry.get("pressure_model") != "cell"
+                or not same_model(a.geometry, b.geometry)):
             parser.error(f"{case}: result decks, horizons or pressure models do not match")
         pairs.append((a, b))
     output.mkdir(parents=True, exist_ok=True)
