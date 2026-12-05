@@ -134,6 +134,23 @@ def test_srdc10_uses_report_boundaries_and_block_conductivity():
     assert model.radial_gap_conductivity(radial, temperature, sim.gas, pressure) == pytest.approx(18.50, abs=0.01)
 
 
+def test_s3_bypass_gas_exchanges_heat_only_with_adjacent_solids():
+    deck = Deck()
+    for case in ("s3", "s3-air", "s3-pressure"):
+        assert deck.case(case)["split_bypass"] is True
+    sim = Simulation(deck, "s3-pressure")
+    core, model, loop = sim.core, sim.core.model, sim.loop
+    assert len(sim.geometry.bypass_paths) == 6
+    regions = {"fuel": np.concatenate([core.cells[model.slices[(col.label, "block")]] for col in model.columns])}
+    regions.update({name: core.cells[model.slices[(name,)]] for name in model.rings})
+    allowed = ({"fuel"}, {"inner_reflector"}, {"outer_reflector"}, {"permanent_reflector", "core_barrel"})
+    heat, *_ = sim._assemble(sim.last_step, np.zeros(len(loop.names)), sim._fluid())
+    for path in sim.geometry.bypass_paths:
+        gas = loop.cells[path]
+        linked = {name for name, cells in regions.items() if np.any(heat.matrix[np.ix_(gas, cells)] != 0)}
+        assert linked in allowed, (path, linked)
+
+
 def test_relief_valve_reseats_at_the_lower_threshold():
     deck = Deck()
     deck.cards["case"]["s0-loop"]["relief"] = True
