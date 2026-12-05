@@ -151,10 +151,11 @@ case s2-pressure extends=s2 description="S2 노심 단독 5 MPa 비교" domain=c
 case s2-natural domain=loop description="가압 자연순환 검산" end_s=430 grid_s=0:30 dt_s=0.1:0.5 trip_s=1 scram_s=1 shutdown=shutdown fixed_rccs=true
 * S3 조사보고서와 01~03 CSV. SRDC-10은 파단 방출로 압력을 계산한다.
 * 110은 증기발생기 상부 압력방출계통 관통부의 근사 위치이며 Cd=0.8은 보고서의 추정값이다.
-case s3 domain=loop description="S3 PSID SRDC-10 파단 감압 전도냉각" end_s=540000 grid_s=0:1:30:120:600:3600:36000 dt_s=0.025:0.1:0.5:2:10:60:120 pressure_Pa=6337300 flow=flow20 break=break-dcc break_node=110 break_cd=0.8 break_back_Pa=100000 scram_s=20 shutdown=shutdown-dcc isolate_s=0 sg_model=SG-0 duct_wall=false sg_vessel=false fixed_rccs=true heads=both parallel_core=true solid_mode=temperature_fluence h451_fluence=3e25 g2020_fluence=2e23 effective_block_conduction=true reflector_barrel_gap_m=0.0035 fuel_limit_K=1873.15 vessel_limit_K=803.15
+* S3 계열도 220번을 6개 통로로 나눈다. 단일 통로는 연료블록과 반사체를 한 헬륨 셀로 이어 반경 방향 전도를 건너뛴다.
+case s3 domain=loop description="S3 PSID SRDC-10 파단 감압 전도냉각" end_s=540000 grid_s=0:1:30:120:600:3600:36000 dt_s=0.025:0.1:0.5:2:10:60:120 pressure_Pa=6337300 flow=flow20 break=break-dcc break_node=110 break_cd=0.8 break_back_Pa=100000 scram_s=20 shutdown=shutdown-dcc isolate_s=0 sg_model=SG-0 duct_wall=false sg_vessel=false fixed_rccs=true heads=both parallel_core=true split_bypass=true solid_mode=temperature_fluence h451_fluence=3e25 g2020_fluence=2e23 effective_block_conduction=true reflector_barrel_gap_m=0.0035 fuel_limit_K=1873.15 vessel_limit_K=803.15
 case s3-air extends=s3 description="S3 감압 후 전 계통 건조공기 치환 민감도" air_below_Pa=101000
 * R7 II-1a 비교. 노심 단독에 20초 감압과 30초 정지를 지정한다.
-case s3-pressure extends=s1-core-20s description="S3 R7 II-1a 노심 단독 지정 감압" end_s=360000 grid_s=0:30:120:600:3600 dt_s=0.1:0.5:2:10:60 pressure=pressure-dcc scram_s=30 shutdown=shutdown-dcc heads=both parallel_core=true solid_mode=temperature_fluence h451_fluence=3e25 g2020_fluence=2e23 effective_block_conduction=true reflector_barrel_gap_m=0.0035 fuel_limit_K=1873.15 vessel_limit_K=803.15
+case s3-pressure extends=s1-core-20s description="S3 R7 II-1a 노심 단독 지정 감압" end_s=360000 grid_s=0:30:120:600:3600 dt_s=0.1:0.5:2:10:60 pressure=pressure-dcc scram_s=30 shutdown=shutdown-dcc heads=both parallel_core=true split_bypass=true solid_mode=temperature_fluence h451_fluence=3e25 g2020_fluence=2e23 effective_block_conduction=true reflector_barrel_gap_m=0.0035 fuel_limit_K=1873.15 vessel_limit_K=803.15
 case power-step extends=s0-loop description="출력 계단 입력" power=power-step end_s=600 dt_s=0.5
 case power-linear extends=s0-loop description="출력 선형 이력" power=power-linear end_s=600 dt_s=0.5
 case flow-linear extends=s0-loop description="지정 유량 이력" flow=flow-linear end_s=600 dt_s=0.5
