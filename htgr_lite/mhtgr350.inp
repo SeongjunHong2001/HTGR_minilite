@@ -20,7 +20,12 @@ volume    350                       label=mc_inlet_mlsv V=2.6 A=1.039 z=8.2:8.2
 channel   200                       role=average A=1.3308:1.3308:1.3308:1.3308:1.3308:1.3308:1.3308:1.3308:1.3308:1.3308:1.3308:1.3308:1.3308:1.4222:1.4164:1.375:1.3739 D=0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.068:0.067:0.116 share=0.8761921784514192 power=0.98484848 columns=53:12
 channel   210                       role=hot A=0.02096:0.02096:0.02096:0.02096:0.02096:0.02096:0.02096:0.02096:0.02096:0.02096:0.02096:0.02096:0.02096:0.022335:0.02179:0.021154:0.021137 D=0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.068:0.067:0.116 share=0.013807821548580828 power=0.01515152 columns=1:0
 channel   220                       role=bypass A=0.5118:0.5118:0.5118:0.5118:0.5118:0.5118:0.5118:0.5118:0.5118:0.5118:0.5118:0.5118:0.5118:0.2833:0.2833:0.2833:0.2833 D=0.00818:0.00818:0.00818:0.00818:0.00818:0.00818:0.00818:0.00818:0.00818:0.00818:0.00818:0.00818:0.00818:0.00466:0.00466:0.00466:0.00466 share=0.11 power=0.0 shape=parallel_plates block_share=0.015 rod_boundary_z=3.9181
-* S2의 노드 220 세분. 각 카드의 A와 P는 상부:하부 유로 면적과 젖은 둘레이다.
+* OECD/NEA MHTGR-350 loading, inner to outer. Columns = standard:RSC.
+* INL/EXT-10-19803 section 8.1.1: uniform radial power per gross fuel-block volume.
+fuel_ring 201                       role=inner columns=6:12 relative_density=1
+fuel_ring 202                       role=middle columns=24:0 relative_density=1
+fuel_ring 203                       role=outer columns=24:0 relative_density=1
+* 공통 폐루프의 노드 220 세분. 각 카드의 A와 P는 상부:하부 유로 면적과 젖은 둘레이다.
 bypass_path fuel_gap                A=0.08231779141104294:0.08231779141104294 P=82.31779141104295:82.31779141104295 shape=parallel_plates wall=fuel
 bypass_path inner_gap               A=0.02369754601226994:0.02369754601226994 P=23.69754601226994:23.69754601226994 shape=parallel_plates wall=inner_reflector
 bypass_path outer_gap               A=0.09728466257668712:0.09728466257668712 P=97.28466257668713:97.28466257668713 shape=parallel_plates wall=outer_reflector
@@ -37,7 +42,7 @@ pipe      400                       label=sche_shell n=2 A=1.64 D=0.025 L=4.0 z0
 
 * 접합부. 순환기 100번과 SCS 410·420번은 체적 없는 장치이다.
 pump      J01                       from=100 to=110 heat_W=3100000 tau=4 omega_rad_s=649.26 rotor_J=95 head_curve=1.45:0.10:0.55 torque_curve=0.40:1.20:-0.60
-device    350                       kind=check A=1.039 K_open=0 K_throttle=2.044063431952663 leak=0.05337605126836238 crack_Pa=0 full_Pa=500 open_s=5 close_s=5
+device    350                       kind=check A=1.039 K_open=0 K_throttle=2.044063431952663 leak=0.05337605126836238 crack_Pa=0 full_Pa=500 open_s=5 close_s=5 open_loss_section=mc_inlet
 device    410                       kind=circulator flow_kg_s=11.6 heat_W=149000
 device    420                       kind=isolation A=0.40 K_open=0.8 K_throttle=0.8 leak=0.00894427190999916 open_s=5 close_s=5
 junction  J02                       from=110 to=120 K_form=-0.067738
@@ -68,8 +73,8 @@ junction  J91                       from=500 to=910 route=secondary
 * 접합부 K_form은 HAMSTER config/calibration/s0_pressure_loss_K.yaml 기준이다.
 * 아래 PSID 정격 구간 압력손실 [Pa] 카드는 등가 루프 운동량에 사용한다.
 loss      mc_outlet_to_core_inlet   ref=120 dp=3400 cells=120:130
-loss      riser                     ref=140 dp=4800 cells=140
-loss      core                      ref=200 dp=34500 cells=200:210:220
+loss      riser                     ref=140 dp=4800 cells=140 shared_scs=true
+loss      core                      ref=200 dp=34500 cells=200:210:220 shared_scs=true
 loss      core_outlet_plenum        ref=230 dp=15800
 loss      hot_duct                  ref=240 dp=4800 cells=240
 loss      sg_inlet_plenum           ref=310 dp=2100
@@ -86,8 +91,10 @@ ring      permanent_reflector       ri=2.413 ro=2.97 material=graphite_2020 shar
 ring      core_barrel               ri=2.973 ro=3.049 material=alloy_800H share=0
 vessel    HS-07                     ri=3.275 ro=3.408 gap_ri=3.201 gap_ro=3.275
 * R1 RPV 측벽은 z 0–17.456 m 전체가 RCCS로 복사한다 (Table I.10). HS-07은 riser 구간만 덮으므로
-* 그 위(상부 플레넘 150 옆, UPTPS 위 공간 포함)와 아래(130 옆)를 같은 벽으로 잇는다. h_inner는 HS-10·HS-09 값.
-wall      HS-07_upper               shape=cylinder inner=150 ri=3.275 L=3.8663 h_inner=100.0 radiation=rccs rpv=true
+* 라이저 위·아래의 강재는 별도 측벽 노드로 질량과 방열면을 계산한다. 내면 막계수는 HS-10·HS-09 값이다.
+* 공통 플랜트: R1 그림 I.9–10, PSID §4.4.4.1.2.3. 플레넘과 겹치는 높이만
+* 고온 금속 슈라우드 → 단열재 → 헬륨 간극 → 측벽으로 연결한다. 층 두께는 HS-10 등가값.
+wall      HS-07_upper               shape=cylinder inner=150 ri=3.275 L=3.8663 h_inner=100.0 radiation=rccs rpv=true shield_layers=HS-10.2:HS-10.1
 layer     HS-07_upper.1             wall=HS-07_upper material=pressure_vessel L=0.133 n=3
 wall      HS-07_lower               shape=cylinder inner=130 ri=3.275 L=0.85 h_inner=140.0 radiation=rccs rpv=true
 layer     HS-07_lower.1             wall=HS-07_lower material=pressure_vessel L=0.133 n=3
@@ -97,7 +104,9 @@ layer     HS-09_floor.1             wall=HS-09_floor material=ceramic_tile L=0.0
 layer     HS-09_floor.2             wall=HS-09_floor material=alloy_800H L=0.05 n=2
 wall      HS-09_lower_head          shape=slab inner=130 h_inner=140.0 A=67.4
 layer     HS-09_lower_head.1        wall=HS-09_lower_head material=pressure_vessel L=0.133 n=3
-wall      HS-10                     shape=slab inner=150 h_inner=100.0 radiation=rccs emissivity=0.8 A=33.69
+* 공통 기기에서 플레넘이 보는 첫 층은 금속이다. 단열재와 상부 헤드 사이
+* 등가 간극 깊이는 기존 UPTPS 상부 공간의 체적을 헤드 면적으로 나눈 값이다.
+wall      HS-10                     shape=slab inner=150 h_inner=100.0 radiation=rccs emissivity=0.8 A=33.69 plenum_layers=HS-10.2:HS-10.1:HS-10.3 backing_volume=uptps_upper_space
 layer     HS-10.1                   wall=HS-10 material=thermal_insulation L=0.1 n=2
 layer     HS-10.2                   wall=HS-10 material=alloy_800H L=0.02 n=1
 layer     HS-10.3                   wall=HS-10 material=pressure_vessel L=0.133 n=2
@@ -136,19 +145,21 @@ signal flow-linear t_s=0:400:420:600 values=1:1:0.9:0.9
 
 * grid_s별 고정 dt_s를 지정한다. 사건·표의 경계점은 계산 시간이 정확히 밟는다.
 case s0 domain=core description="Ex2b 노심 정상과 10초 유지" end_s=10 dt_s=0.05 pressure_Pa=6390000 fixed_rccs=true hot_neighbors=0
-case s0-loop domain=loop description="정격 폐루프 노달도와 10초 유지" end_s=10 dt_s=0.05 fixed_rccs=true hot_neighbors=0 sg_model=SG-0 stagnant_volumes=comparison_only nodal_pressure=true
-case s1 domain=loop description="S1 강제유량 상실" end_s=3600 grid_s=0:30:120 dt_s=0.1:0.5:5 flow=flow30 scram_s=0 shutdown=shutdown
+* 같은 정격 플랜트에서 S1·S1b·S2를 시작한다. SCS는 기동 명령을 받을 때까지 대기한다.
+case s0-loop domain=loop description="공통 폐루프 정격 정상상태와 10초 유지" end_s=10 dt_s=0.5 fuel_rings=true axial_peak_mean=1.2 inventory_pressure_spread=0.02 scs_installed=true check_valve=true relief=true sg_model=SG-R sg_retained_profile=true split_bypass=true parallel_core=true heads=upper plenum_shield=true duct_wall=true sg_vessel=true fixed_rccs=false stagnant_volumes=state
+case s0-loop-nodal domain=loop description="정상 노달도와 고정 열경계 검산" end_s=10 dt_s=0.05 fixed_rccs=true hot_neighbors=0 sg_model=SG-0 stagnant_volumes=comparison_only nodal_pressure=true
+case s1 extends=s0-loop description="S1 강제유량 상실" end_s=3600 flow=flow30 scram_s=0 shutdown=shutdown
 case s1-20s extends=s1 description="S1 20초 유량 감소" flow=flow20
-case s1-core extends=s1 description="S1 노심 단독 30초" domain=core pressure_Pa=6390000 fixed_rccs=true
+case s1-core domain=core description="S1 노심 단독 30초" end_s=3600 grid_s=0:30:120 dt_s=0.1:0.5:5 flow=flow30 scram_s=0 shutdown=shutdown pressure_Pa=6390000 fixed_rccs=true
 case s1-core-20s extends=s1-core description="S1 노심 단독 20초" flow=flow20
-case s1-inertia domain=loop description="순환기 트립과 저유량 스크램" end_s=300 grid_s=0:30 dt_s=0.05:0.5 trip_s=1 check_valve=true scram_below_kg_s=125 scram_delay_s=0.5 shutdown=shutdown fixed_rccs=true
-case s1b domain=loop description="S1b 증기발생기 격리와 정지냉각 기동" end_s=600 grid_s=0:30:300 dt_s=0.1:0.5:1 trip_s=0 check_valve=true scram_s=0 shutdown=shutdown isolate_s=10 scs_start_s=300 scs=scs-ramp sg_retained_profile=true
-case s2 extends=s1 description="S2 가압 전도냉각" end_s=360000 grid_s=0:60:600:3600:36000 dt_s=0.1:1:10:60:120 scram_s=57 shutdown=shutdown-pcc isolate_s=0 pressure_Pa=6390000 relief=true heads=upper duct_wall=false sg_vessel=false split_bypass=true parallel_core=true sg_retained_profile=true
+case s1-inertia extends=s0-loop description="순환기 트립과 저유량 스크램" end_s=300 grid_s=0:30 dt_s=0.05:0.5 trip_s=1 scram_below_kg_s=125 scram_delay_s=0.5 shutdown=shutdown
+case s1b extends=s0-loop description="S1b 증기발생기 격리와 정지냉각 기동" end_s=600 trip_s=0 scram_s=0 shutdown=shutdown isolate_s=10 scs_start_s=300 scs=scs-ramp
+case s2 extends=s0-loop description="S2 가압 전도냉각" end_s=360000 flow=flow30 scram_s=57 shutdown=shutdown-pcc isolate_s=0
 case s2-20s extends=s2 description="S2 20초 유량 감소" flow=flow20 end_s=540000
 case s2-delayed extends=s2 description="S2 지연 스크램" scram_s=300 end_s=540000
 case s2-fixed-rccs extends=s2 description="S2 고정 경계 RCCS 비교" fixed_rccs=true
-case s2-pressure extends=s2 description="S2 노심 단독 5 MPa 비교" domain=core isolate_s=-1 relief=false pressure=pressure-pcc fixed_rccs=true
-case s2-natural domain=loop description="가압 자연순환 검산" end_s=430 grid_s=0:30 dt_s=0.1:0.5 trip_s=1 scram_s=1 shutdown=shutdown fixed_rccs=true
+case s2-pressure extends=s1-core description="S2 노심 단독 5 MPa 비교" end_s=360000 grid_s=0:60:600:3600:36000 dt_s=0.1:1:10:60:120 scram_s=57 shutdown=shutdown-pcc pressure=pressure-pcc heads=upper split_bypass=true parallel_core=true
+case s2-natural extends=s0-loop description="가압 자연순환 검산" end_s=430 grid_s=0:30 dt_s=0.1:0.5 trip_s=1 scram_s=1 shutdown=shutdown
 * S3 조사보고서와 01~03 CSV. SRDC-10은 파단 방출로 압력을 계산한다.
 * 110은 증기발생기 상부 압력방출계통 관통부의 근사 위치이며 Cd=0.8은 보고서의 추정값이다.
 * S3 계열도 220번을 6개 통로로 나눈다. 단일 통로는 연료블록과 반사체를 한 헬륨 셀로 이어 반경 방향 전도를 건너뛴다.
@@ -162,7 +173,7 @@ case flow-linear extends=s0-loop description="지정 유량 이력" flow=flow-li
 case power-80 extends=power-linear description="코사인 램프로 정격 출력의 80% 도달" power=power-80
 case power-50 extends=power-linear description="코사인 램프로 정격 출력의 50% 도달" power=power-50
 case power-change extends=power-linear description="10~15초 지정 총출력 감소" power=power-change end_s=300
-case valve-cycle extends=s0-loop description="정지냉각 분기 개폐" end_s=260 dt_s=0.5 scs_start_s=5 scs_stop_s=190 scs=scs-cycle stagnant_volumes=state nodal_pressure=false
-case scs-start extends=s1b description="과도 검산용 정지냉각 기동" trip_s=1 scram_s=2 isolate_s=-1 scs_start_s=301 scs=scs-start fixed_rccs=true
-case break-transient extends=s1-inertia description="하부 플레넘 파단 초기 응답" break=break-transient break_node=230 break_cd=0.6 break_back_Pa=101325 scram_below_kg_s=0 scram_s=2
-case feature-matrix extends=s0-loop description="다절점 압력용기와 RCCS-1 무외란 20초" end_s=20 fixed_rccs=false heads=both rpv_radial_nodes=4 parallel_core=true sg_model=SG-R sg_retained_profile=true stagnant_volumes=state nodal_pressure=false solid_mode=temperature_fluence h451_fluence=3e25 g2020_fluence=1e23
+case valve-cycle extends=s0-loop description="정지냉각 분기 개폐" end_s=260 dt_s=0.5 scs_start_s=5 scs_stop_s=190 scs=scs-cycle
+case scs-start extends=s1b description="과도 검산용 정지냉각 기동" trip_s=1 scram_s=2 isolate_s=-1 scs_start_s=301 scs=scs-start
+case break-transient extends=s1-inertia description="하부 플레넘 파단 초기 응답" break=break-transient break_node=230 break_cd=0.6 break_back_Pa=101325 relief=false scram_below_kg_s=0 scram_s=2
+case feature-matrix extends=s0-loop-nodal description="다절점 압력용기와 RCCS-1 무외란 20초" end_s=20 fixed_rccs=false heads=both rpv_radial_nodes=4 parallel_core=true sg_model=SG-R sg_retained_profile=true stagnant_volumes=state nodal_pressure=false solid_mode=temperature_fluence h451_fluence=3e25 g2020_fluence=1e23

@@ -4,6 +4,7 @@ import argparse
 import csv
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 
@@ -33,6 +34,12 @@ def vessel_extension_geometry(sim):
                 elevations = elevations[::-1]
             sections[part.name] = dict(elevations_m=elevations.tolist(), radial_faces_m=part.radial_faces.tolist(),
                                        temperature_columns=[[sim.state_names[i] for i in row] for row in part.cells])
+            if part.shield is not None:
+                shield = part.shield
+                sections[part.name]["plenum_shield"] = dict(
+                    elevations_m=list(shield.elevations), radial_faces_m=shield.faces.tolist(),
+                    gas_film_area_m2=shield.film_area, vessel_overlap_area_m2=part.area_in * shield.fraction,
+                    temperature_columns=[sim.state_names[i] for i in shield.cells])
     return sections
 
 
@@ -64,7 +71,14 @@ def write_geometry(file, sim):
                                         for name in geo.stagnant if name not in loop.cells},
         core_fuel_volume_m3={col.label: col.V_fuel.tolist() for col in solid_geometry.columns},
         core_block_volume_m3={col.label: col.V_block.tolist() for col in solid_geometry.columns},
-        core_axial_materials=solid_geometry.by_label["average"].material,
+        core_axial_materials=solid_geometry.columns[0].material,
+        core_fuel_channels=geo.fuel_channels, core_fuel_ring_radii_m=solid_geometry.fuel_bounds,
+        core_fuel_columns={col.label: col.column_counts for col in solid_geometry.columns},
+        core_block_footprint_m2={col.label: col.block_area for col in solid_geometry.columns},
+        core_relative_power_density={col.label: col.relative_density for col in solid_geometry.columns
+                                     if col.relative_density is not None},
+        core_power_fractions={col.label: (sim.core.channel_power[col.label] * sim.core.axial).tolist()
+                              for col in solid_geometry.columns},
         core_fuel_radii_m=[solid_geometry.fuel_ri, solid_geometry.fuel_ro],
         core_reflector_radii_m=solid_geometry.ring_bounds,
         core_riser_node=sim.core.riser_node,
@@ -86,6 +100,17 @@ def write_geometry(file, sim):
         heat_structure_grid={part.name: list(part.cells.shape) for part in sim.structures},
         design_loss_calibration=loop.loss_calibration, rated_head_Pa=sim.rated_head,
     )
+    radiation = sim.plenum_radiation
+    if radiation is not None:
+        data["upper_plenum_radiation"] = dict(
+            surfaces=radiation.labels, area_m2=radiation.areas.tolist(), view_factors=radiation.view.tolist(),
+            solid_columns=[sim.state_names[i] for i in radiation.cells[:-1]],
+            head_materials=radiation.roof.material, backing_gap_m=radiation.roof.back_gap[1],
+        )
+        if getattr(radiation, "floor_length", None) is not None:
+            data["upper_plenum_floor_convection"] = dict(
+                surfaces=radiation.labels[:-2], area_m2=radiation.areas[:-2].tolist(),
+                characteristic_length_m=radiation.floor_length.tolist())
     json.dump(data, file, ensure_ascii=False, indent=2, allow_nan=False)
     file.write("\n")
 
@@ -127,6 +152,46 @@ def write_results(path, sim, initial, rows, temperatures):
         writer.writerows(rows)
     np.savez_compressed(path / "cell_history.npz", time_s=[row["time_s"] for row in rows],
                         names=sim.state_names, temperature_K=temperatures)
+    return write_final_state(path, sim, initial, rows[0], rows[-1])
+
+
+def run_to_directory(path, sim, end, dt=None, save_interval=None):
+    """Stream accepted samples so long runs do not retain every state in RAM."""
+    if save_interval is not None and (not np.isfinite(save_interval) or save_interval <= 0):
+        raise ValueError("Save interval must be positive and finite")
+    initial = sim.temperature.copy()
+    first = sim.record
+    next_save = sim.t
+    path.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=path) as directory:
+        temp = Path(directory)
+        with (temp / "history.csv").open("w", encoding="utf-8", newline="") as history, \
+                (temp / "temperature.bin").open("wb") as temperatures, (temp / "time.bin").open("wb") as times:
+            writer = csv.DictWriter(history, fieldnames=list(first))
+            writer.writeheader()
+            for row in sim.run(end, dt):
+                t = row["time_s"]
+                if t < next_save and t != end:
+                    continue
+                writer.writerow(row)
+                times.write(np.float64(t).tobytes())
+                temperatures.write(sim.temperature.tobytes())
+                if save_interval is not None:
+                    next_save = (np.floor(t / save_interval) + 1) * save_interval
+        times = np.memmap(temp / "time.bin", dtype=np.float64, mode="r")
+        temperatures = np.memmap(temp / "temperature.bin", dtype=np.float64, mode="r",
+                                 shape=(len(times), len(initial)))
+        try:
+            np.savez_compressed(temp / "cell_history.npz", time_s=times, names=sim.state_names,
+                                temperature_K=temperatures)
+        finally:
+            del temperatures, times
+        for name in ("history.csv", "cell_history.npz"):
+            (temp / name).replace(path / name)
+    return write_final_state(path, sim, initial, first, sim.record)
+
+
+def write_final_state(path, sim, initial, first, last):
     with (path / "temperatures.csv").open("w", encoding="utf-8", newline="") as file:
         writer = csv.writer(file)
         writer.writerow(("state", "initial_K", "final_K"))
@@ -134,7 +199,7 @@ def write_results(path, sim, initial, rows, temperatures):
     with (path / "geometry.json").open("w", encoding="utf-8") as file:
         write_geometry(file, sim)
     with (path / "properties.csv").open("w", encoding="utf-8", newline="") as file:
-        write_properties(file, sim, initial, rows[0], rows[-1])
+        write_properties(file, sim, initial, first, last)
     summary = dict(
         case=sim.name, description=sim.case["description"], input=sim.case,
         duration_s=sim.t, case_duration_s=sim.duration, steps=sim.steps,
@@ -142,7 +207,7 @@ def write_results(path, sim, initial, rows, temperatures):
         solid_properties=sim.solid_properties.describe(), coolant_ranges=sim.fluid_ranges,
         property_sources=dict(helium="R1 Table AIV.13, minilite.loop", air="minilite.loop AIR_TABLE",
                               solid="R1 AIV.1–12, minilite.core"),
-        initial=rows[0], final=rows[-1],
+        initial=first, final=last,
     )
     temperature_checks = {}
     for output, field in (("fuel_center_K", "fuel_limit_K"), ("vessel_K", "vessel_limit_K")):
@@ -167,6 +232,7 @@ def main(argv=None):
     parser.add_argument("--inspect", action="store_true", help="show active equipment and rated conditions")
     parser.add_argument("--end", type=float, help="end time in seconds")
     parser.add_argument("--dt", type=float, help="override the deck's time intervals in seconds")
+    parser.add_argument("--save-interval", type=float, help="sample output every N seconds (default: every accepted step)")
     parser.add_argument("--cell-pressure", action="store_true", help="couple cell pressures and face momentum in helium loops")
     parser.add_argument("--output", type=Path, help="output root (default: outputs or outputs/cell-pressure)")
     args = parser.parse_args(argv)
@@ -200,16 +266,12 @@ def main(argv=None):
             print("Active junctions:", " ".join(name for name, _, _, _, _ in sim.loop.active_connections))
             print(f"Rated flow: {sim.flow:g} kg/s, pressure: {sim.pressure:g} Pa")
             return 0
-        initial = sim.temperature.copy()
-        rows, temperatures = [], []
-        for row in sim.run(sim.duration if args.end is None else args.end, args.dt):
-            rows.append(row)
-            temperatures.append(sim.temperature.copy())
         default_output = Path(__file__).resolve().parent / "outputs"
         if sim.cell_pressure:
             default_output /= "cell-pressure"
         output = ((args.output or default_output) / sim.name).resolve()
-        summary = write_results(output, sim, initial, rows, temperatures)
+        summary = run_to_directory(output, sim, sim.duration if args.end is None else args.end,
+                                   args.dt, args.save_interval)
     except (KeyError, OSError, ValueError, TypeError, FloatingPointError, np.linalg.LinAlgError) as error:
         parser.exit(2, f"{error}\n")
     fuel, vessel = (summary["peaks"][key] for key in ("fuel_center_K", "vessel_K"))

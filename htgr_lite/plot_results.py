@@ -10,9 +10,9 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 if __package__:
-    from .core_cutaway import reactor_mesh
+    from .core_cutaway import power_mesh, reactor_mesh
 else:
-    from core_cutaway import reactor_mesh
+    from core_cutaway import power_mesh, reactor_mesh
 
 
 DEFAULT_Y = ("core_inlet_K", "core_outlet_K", "fuel_center_K", "vessel_K", "pressure_Pa")
@@ -187,7 +187,7 @@ def main(argv=None):
                         help="case name under htgr_lite/outputs or path to a result directory")
     parser.add_argument("--y", nargs="+", metavar="COLUMN", help="numeric columns to plot against time")
     parser.add_argument("--list", nargs="?", const="", metavar="FILTER", help="list numeric columns (optional text filter)")
-    parser.add_argument("--geometry", nargs="+", choices=("temperature", "coolant-temperature", "pressure"),
+    parser.add_argument("--geometry", nargs="+", choices=("temperature", "coolant-temperature", "pressure", "power"),
                         help="create one or more interactive 3D views")
     parser.add_argument("--time-unit", choices=SECONDS_PER_UNIT, default="s")
     parser.add_argument("--frames", type=int, default=60, help="maximum saved time samples in each 3D slider")
@@ -233,7 +233,7 @@ def main(argv=None):
         if args.geometry:
             geometry = json.loads((directory / "geometry.json").read_text(encoding="utf-8"))
             for mode in dict.fromkeys(args.geometry):
-                times = time if mode == "pressure" else temperature_time
+                times = time if mode in ("power", "pressure") else temperature_time
                 indices = np.linspace(0, len(times) - 1, min(len(times), args.frames), dtype=int)
                 if mode == "temperature":
                     fig, updates = reactor_mesh(geometry, temperatures, indices, directory)
@@ -241,11 +241,15 @@ def main(argv=None):
                     caption = "Model elevations on both panels · Path spacing is schematic · Hover to inspect a cell"
                     if "vessel_extensions" not in geometry:
                         caption += " · Archived geometry shows the riser-height vessel wall"
+                elif mode == "power":
+                    fig, updates = power_mesh(geometry, history["power_W"], indices)
+                    title = "Fuel power by ring and elevation"
+                    caption = "Integrated MW per fuel cell · Color scale fixed for all times"
                 else:
                     fig, updates, caption = hydraulic_plot(geometry, mode, history if mode == "pressure" else temperatures,
                                                            indices)
                     title = "Hydraulic pressure" if mode == "pressure" else "Coolant temperature"
-                if legacy and mode != "pressure":
+                if legacy and mode in ("temperature", "coolant-temperature"):
                     caption += " · Saved endpoints"
                 set_3d_layout(fig, updates, times[indices], args.time_unit, f"{directory.name} · {title}", caption)
                 plots[f"geometry_{mode.replace('-', '_')}"] = fig
@@ -253,7 +257,7 @@ def main(argv=None):
         output.mkdir(parents=True, exist_ok=True)
         for name, fig in plots.items():
             path = output / f"{name}.html"
-            fig.write_html(path, config=dict(displaylogo=False, scrollZoom=True))
+            fig.write_html(path, auto_play=False, config=dict(displaylogo=False, scrollZoom=True))
             print(path.resolve())
     except (OSError, ValueError, KeyError) as error:
         parser.exit(2, f"{type(error).__name__}: {error}\n")

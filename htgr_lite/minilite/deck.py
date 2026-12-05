@@ -1,5 +1,6 @@
 """Read minilite cards and the time histories used by the HTGR cases."""
 
+from copy import copy
 from dataclasses import dataclass
 from math import cos, isfinite, pi
 from pathlib import Path
@@ -14,7 +15,7 @@ import numpy as np
 DEFAULT_DECK = Path(__file__).resolve().parents[1] / "mhtgr350.inp"
 CARD_TYPES = {
     "plant", "volume", "pipe", "channel", "bypass_path", "stagnant", "junction", "pump", "device", "loss",
-    "core", "fuel", "ring", "vessel", "wall", "layer", "sg", "rccs", "scs",
+    "core", "fuel", "fuel_ring", "ring", "vessel", "wall", "layer", "sg", "rccs", "scs",
     "release", "signal", "case",
 }
 
@@ -116,6 +117,117 @@ class Deck:
             raise ValueError(f"Expected exactly one {kind} card")
         return next(iter(self.cards[kind].values()))
 
+    def with_fuel_rings(self):
+        """Resolve the two source channel inventories into disjoint radial fuel paths."""
+        channels = self.cards["channel"]
+        template = {c["role"]: name for name, c in channels.items()}
+        average, hot = template["average"], template["hot"]
+        parents = (average, hot)
+        rings = self.cards["fuel_ring"]  # Ordered from the central reflector outwards.
+        counts = np.asarray([r["columns"] for r in rings.values()], dtype=float)
+        inventory = np.asarray([channels[n]["columns"] for n in parents], dtype=float)
+        if (counts.ndim != 2 or counts.shape[1] != 2 or not np.isfinite(counts).all()
+                or (counts < 0).any() or (counts != np.floor(counts)).any() or (counts.sum(axis=1) == 0).any()
+                or not np.array_equal(counts.sum(axis=0), inventory.sum(axis=0))):
+            raise ValueError("Fuel rings must partition the standard and RSC column inventories exactly")
+        occupied = channels.keys() | self.cards["volume"].keys() | self.cards["pipe"].keys() | self.cards["device"].keys()
+        if not all(node_id(float(n)) == n and n not in occupied for n in rings):
+            raise ValueError("Fuel rings require distinct new numeric channel IDs")
+        roles = [r["role"] for r in rings.values()]
+        if len(set(roles)) != len(roles) or set(roles).intersection(template):
+            raise ValueError("Fuel rings require distinct role names")
+        # Area and wetted perimeter are extensive. Recover each block type from
+        # the two independent source inventories at every elevation, then regroup.
+        area = np.asarray([channels[n]["A"] for n in parents])
+        perimeter = 4 * area / np.asarray([channels[n]["D"] for n in parents])
+        if np.linalg.matrix_rank(inventory) < len(parents):
+            raise ValueError("Channel cards must distinguish standard and RSC hydraulic geometry")
+        ring_area = counts @ np.linalg.solve(inventory, area)
+        ring_perimeter = counts @ np.linalg.solve(inventory, perimeter)
+        if np.any(ring_area <= 0) or np.any(ring_perimeter <= 0):
+            raise ValueError("Fuel ring coolant area and wetted perimeter must be positive")
+        total_share = sum(channels[n]["share"] for n in parents)
+        weights = counts.sum(axis=1) * [number(c, "relative_density") for c in rings.values()]
+        weight_sum = weights.sum()
+        if not np.isfinite(weight_sum) or weight_sum <= 0:
+            raise ValueError("Fuel rings require a positive integrated power")
+        resolved = copy(self)
+        resolved.cards = self.cards.copy()
+        resolved.cards["channel"] = {n: c for n, c in channels.items() if n not in parents}
+        bypass = self.cards["bypass_path"]
+        split_paths = {}
+        resolved.cards["bypass_path"] = dict(bypass)
+        for name, card in bypass.items():
+            if not card.get("per_fuel_ring"):
+                continue
+            if card["wall"] != "fuel":
+                raise ValueError(f"{name}: per_fuel_ring requires a fuel block gap")
+            del resolved.cards["bypass_path"][name]
+            split_paths[name] = []
+            for role, fraction in zip(roles, counts.sum(axis=1) / counts.sum(), strict=True):
+                key = f"{name}_{role}"
+                if key in bypass or key in resolved.cards["bypass_path"]:
+                    raise ValueError(f"{name}: duplicate resolved bypass path {key}")
+                split_paths[name].append(key)
+                resolved.cards["bypass_path"][key] = dict(
+                    card, fuel_ring=role, A=np.asarray(card["A"]) * fraction, P=np.asarray(card["P"]) * fraction)
+        for i, (n, c) in enumerate(rings.items()):
+            resolved.cards["channel"][n] = dict(
+                c, A=ring_area[i], D=4 * ring_area[i] / ring_perimeter[i],
+                share=float(total_share * ring_area[i, 0] / area[:, 0].sum()), power=float(weights[i] / weight_sum))
+
+        new_ids = {average: tuple(map(float, rings)), hot: ()}
+
+        def expand_nodes(ids):
+            return tuple(v for n in ids for v in new_ids.get(node_id(n), (n,)))
+
+        core_name, = self.cards["core"]
+        core = self.one("core")
+        resolved.cards["core"] = {core_name: dict(core, open_nodes=expand_nodes(core["open_nodes"]))}
+        resolved.cards["loss"] = {n: dict(c) for n, c in self.cards["loss"].items()}
+        for c in resolved.cards["loss"].values():
+            if node_id(c["ref"]) in parents:
+                # A common-plenum pressure drop uses the first common downstream volume.
+                c["ref"] = core["open_nodes"][-1]
+            if "cells" in c:
+                c["cells"] = expand_nodes(np.atleast_1d(c["cells"]).tolist())
+        resolved.cards["junction"] = {}
+        resolved.order = []
+        # Both source paths must have the same ports and form-loss data before
+        # replacing them by disjoint parallel paths between the same plenums.
+        def ports(node):
+            signatures = []
+            for card in self.cards["junction"].values():
+                for side in ("from", "to"):
+                    if node_id(card[side]) == node:
+                        signatures.append(tuple(sorted({**card, side: "fuel"}.items())))
+            return sorted(signatures, key=repr)
+
+        if ports(hot) != ports(average):
+            raise ValueError("Fuel ring expansion requires matching endpoints and loss data for the source channels")
+        for kind, n in self.order:
+            if kind == "bypass_path" and n in split_paths:
+                resolved.order.extend((kind, key) for key in split_paths[n])
+                continue
+            if kind == "channel" and n in parents:
+                if n == average:
+                    resolved.order.extend(("channel", r) for r in rings)
+                continue
+            if kind == "junction":
+                c = self.cards[kind][n]
+                sides = {node_id(c[side]): side for side in ("from", "to")}
+                if hot in sides:
+                    continue
+                if average in sides:
+                    for r in rings:
+                        name = f"{n}.{r}"
+                        resolved.cards[kind][name] = {**c, sides[average]: float(r)}
+                        resolved.order.append((kind, name))
+                    continue
+                resolved.cards[kind][n] = c
+            resolved.order.append((kind, n))
+        return resolved
+
     def case(self, name, parents=()):
         if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name) or name not in self.cards["case"]:
             raise ValueError(f"Unknown case {name!r}. Available: {', '.join(self.cards['case'])}")
@@ -146,7 +258,7 @@ def node_id(value):
 
 def grid(fields):
     starts = tuple(np.atleast_1d(fields.get("grid_s", 0.0)))
-    steps = tuple(np.atleast_1d(fields.get("dt_s", 1.0)))
+    steps = tuple(np.atleast_1d(fields.get("dt_s", 0.5)))
     if (starts[0] != 0 or len(starts) != len(steps) or not np.all(np.isfinite([starts, steps]))
             or any(a >= b for a, b in zip(starts, starts[1:])) or min(steps) <= 0):
         raise ValueError("grid_s must increase from zero with one positive dt_s per interval")
