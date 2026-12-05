@@ -35,12 +35,17 @@ def axial_materials(geometry, directory):
     return [blocks[i] for i in range(1, count + 1)]
 
 
+def fuel_channels(geometry):
+    return geometry.get("core_fuel_channels") or dict(zip(("average", "hot"), geometry["core_flow_paths"][:2]))
+
+
 def core_tracks(geometry, materials):
     """Map each track's visible cells to the stored states and solver elevations."""
     hydraulic = geometry["hydraulic_nodes"]
     paths = geometry["core_flow_paths"]
     groups = {}
-    for role, node in zip(("average", "hot"), paths[:2], strict=True):
+    fuel_paths = fuel_channels(geometry)
+    for role, node in fuel_paths.items():
         compact, block, coolant = [], [], []
         for axial, (bounds, material) in enumerate(zip(pairwise(hydraulic[node]["faces"]), materials,
                                                        strict=True), start=1):
@@ -58,7 +63,9 @@ def core_tracks(geometry, materials):
         riser = next((node for node, data in hydraulic.items() if data["label"] == "riser"), None)
     bypass = []
     groups["Bypass"] = bypass
-    fluid_paths = paths[2:] if riser is None else paths[2:] + [riser]
+    fluid_paths = [node for node in paths if node not in fuel_paths.values()]
+    if riser is not None:
+        fluid_paths.append(riser)
     for node in fluid_paths:
         data = hydraulic[node]
         targets = geometry.get("core_bypass_heat_targets", {}).get(node, ())
@@ -79,17 +86,23 @@ def core_tracks(geometry, materials):
     return groups
 
 
-def radial_cells(geometry, average_block):
+def radial_cells(geometry, groups):
     def at_radius(cell, radii):
         return cell._replace(label=f"{cell.label}<br>r {radii[0]:.6g}–{radii[1]:.6g} m"), radii
 
     rings = geometry["core_reflector_radii_m"]
     fuel = geometry.get("core_fuel_radii_m") or [rings["inner_reflector"][1], rings["outer_reflector"][0]]
-    for index, block in enumerate(average_block, start=1):
-        yield at_radius(block, fuel)
+    bounds = geometry.get("core_fuel_ring_radii_m") or {"average": fuel}
+    nodes = fuel_channels(geometry)
+    for role, radii in bounds.items():
+        blocks = groups[f"{role.title()} · {nodes[role]}"][1].cells
+        for block in blocks:
+            yield at_radius(block, radii)
+    axial_faces = geometry["hydraulic_nodes"][next(iter(nodes.values()))]["faces"]
+    for index, z in enumerate(pairwise(axial_faces), start=1):
         for name, radii in rings.items():
             label = name.replace("_", " ").title()
-            yield at_radius(Cell(f"T_K.core.{name}.ring.{index}", block.z, f"{label} · axial {index}"), radii)
+            yield at_radius(Cell(f"T_K.core.{name}.ring.{index}", tuple(sorted(z)), f"{label} · axial {index}"), radii)
 
     main_grid = geometry.get("vessel_temperature_columns")
     radial_faces = geometry["vessel_radial_faces_m"]
@@ -148,7 +161,7 @@ def cell_edges(outlines):
     return segments_trace(sorted(segments), line=dict(color="#47566b", width=1.5), opacity=0.6)
 
 
-def mesh(cells, cell_shape, temperatures, indices):
+def mesh(cells, cell_shape, temperatures, indices, *, decimals=3):
     vertices, faces, outlines, counts, labels, series = [], [], [], [], [], []
     offset = 0
     for cell, location in cells:
@@ -163,11 +176,36 @@ def mesh(cells, cell_shape, temperatures, indices):
     x, y, z = np.concatenate(vertices).T
     i, j, k = np.concatenate(faces).T
     values = np.column_stack(series)
-    colors = [np.repeat(values[index], counts).round(3).tolist() for index in indices]
+    colors = [np.repeat(values[index], counts).round(decimals).tolist() for index in indices]
     trace = go.Mesh3d(x=x, y=y, z=z, i=i, j=j, k=k, intensity=colors[0], coloraxis="coloraxis",
                       text=np.repeat(labels, counts), flatshading=True, lighting=dict(ambient=0.86, diffuse=0.30),
                       hovertemplate="%{text}<br>Temperature · %{intensity:.2f} K<extra></extra>")
     return trace, cell_edges(outlines), colors, (float(values.min()), float(values.max()))
+
+
+def power_mesh(geometry, total_power, indices):
+    bounds = geometry.get("core_fuel_ring_radii_m")
+    if not bounds:
+        raise ValueError("The power cutaway requires results with resolved radial fuel rings")
+    cells, series = [], {}
+    for role, radii in bounds.items():
+        node = geometry["core_fuel_channels"][role]
+        faces = geometry["hydraulic_nodes"][node]["faces"]
+        weights = geometry["core_power_fractions"][role]
+        for i, (z, fraction, material) in enumerate(zip(pairwise(faces), weights, geometry["core_axial_materials"],
+                                                         strict=True), start=1):
+            if material == "fuel_block":
+                key = f"{role} · {node} · {i}"
+                label = f"{role.title()} ring · axial {i}<br>Core power share {100*fraction:.3f}%"
+                cells.append((Cell(key, tuple(sorted(z)), label), radii))
+                series[key] = total_power * fraction / 1e6
+    trace, edges, colors, (_, high) = mesh(cells, annular_cell, series, indices, decimals=6)
+    trace.hovertemplate = "%{text}<br>Cell power · %{intensity:.5g} MW<extra></extra>"
+    fig = go.Figure([trace, edges])
+    fig.update_layout(coloraxis=dict(colorscale="Inferno", cmin=0, cmax=high or 1, colorbar=dict(title="MW / cell")))
+    fig.update_scenes(xaxis_title="x (m)", yaxis_title="y (m)", zaxis_title="Elevation (m)", aspectmode="data",
+                      camera=dict(eye=dict(x=1.55, y=-2.05, z=0.85)))
+    return fig, [(go.Mesh3d(intensity=color),) for color in colors]
 
 
 def track_layout(groups, geometry):
@@ -222,15 +260,14 @@ def track_labels(entries, z, size, color):
 
 def reactor_mesh(geometry, temperatures, indices, directory):
     tracks = core_tracks(geometry, axial_materials(geometry, directory))
-    _, average_block, _ = next(iter(tracks.values()))
-    assembly, left_edges, left_colors, left_limits = mesh(radial_cells(geometry, average_block.cells), annular_cell,
+    assembly, left_edges, left_colors, left_limits = mesh(radial_cells(geometry, tracks), annular_cell,
                                                           temperatures, indices)
     cells, ports, headings, labels = track_layout(tracks, geometry)
     columns, right_edges, right_colors, right_limits = mesh(cells, track_cell, temperatures, indices)
 
     fig = make_subplots(rows=1, cols=2, specs=[[{"type": "scene"}, {"type": "scene"}]],
                         column_widths=[0.39, 0.61], horizontal_spacing=0.025,
-                        subplot_titles=("Radial cutaway · average blocks", "Parallel calculation paths · elevation (m)"))
+                        subplot_titles=("Radial cutaway · solid cells", "Parallel calculation paths · elevation (m)"))
     fig.add_trace(assembly, row=1, col=1)
     fig.add_trace(columns, row=1, col=2)
     fig.add_trace(left_edges, row=1, col=1)

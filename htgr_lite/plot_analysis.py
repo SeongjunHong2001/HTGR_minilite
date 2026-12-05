@@ -10,7 +10,7 @@ import numpy as np
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
-from .core_cutaway import axial_materials, core_tracks
+from .core_cutaway import axial_materials, core_tracks, fuel_channels
 from .minilite.deck import Deck
 from .plot_results import SECONDS_PER_UNIT, main as plot_results, read_history, read_temperatures
 
@@ -19,7 +19,9 @@ OUTPUTS = Path(__file__).resolve().parent / "outputs"
 CASES = {"s1": ("강제유량 상실", "min", 60),
          "s1b": ("증기발생기 격리와 정지냉각 기동", "min", 360),
          "s2": ("가압 전도냉각", "h", 120)}
-PATH_NAMES = {"fuel_gap": "연료 블록 간극", "inner_gap": "내측 간극", "outer_gap": "외측 간극",
+PATH_NAMES = {"fuel_gap": "연료 블록 간극", "fuel_gap_inner": "내측 연료 블록 간극",
+              "fuel_gap_middle": "중간 연료 블록 간극", "fuel_gap_outer": "외측 연료 블록 간극",
+              "inner_gap": "내측 간극", "outer_gap": "외측 간극",
               "inner_rods": "내측 제어봉", "outer_rods": "외측 제어봉", "barrel_gap": "배럴 간극"}
 EVENT_NAMES = {"trip": "순환기 정지", "scram": "스크램", "sg_isolated": "SG 격리", "scs_enabled": "SCS 기동",
                "scs_disabled": "SCS 정지", "relief_opened": "릴리프 개방", "relief_closed": "릴리프 닫힘"}
@@ -34,6 +36,10 @@ class Run:
     values: dict
     summary: dict
     geometry: dict
+
+    @property
+    def has_scs(self):
+        return "device.420.opening" in self.values
 
     @classmethod
     def load(cls, directory):
@@ -134,7 +140,8 @@ def compare(fig, row, baseline, coupled, key, title, unit, color, *, divisor=1, 
 
 def path_name(geometry, node):
     label = geometry["hydraulic_nodes"][node]["label"]
-    return {"average": "평균", "hot": "고온", "bypass": "통합 우회", **PATH_NAMES}.get(label, label)
+    return {"average": "평균", "hot": "고온", "inner": "내측 연료 링", "middle": "중간 연료 링",
+            "outer": "외측 연료 링", "bypass": "통합 우회", **PATH_NAMES}.get(label, label)
 
 
 def pressure_charts(baseline, coupled, unit, early):
@@ -188,19 +195,20 @@ def initial_charts(baseline, coupled, stop):
     compare(fig, 2, baseline, coupled, "core_outlet_K", "노심 출구", "s", COLORS[1], stop=stop)
     compare(fig, 3, baseline, coupled, "primary_flow_kg_s", "주순환", "s", COLORS[0], stop=stop)
     compare(fig, 3, baseline, coupled, "core_flow_kg_s", "노심 입구 합계", "s", COLORS[2], stop=stop)
-    if coupled.summary["case"] == "s1b":
+    if coupled.has_scs:
         compare(fig, 3, baseline, coupled, "scs_flow_kg_s", "SCS", "s", COLORS[3], stop=stop)
     return fig
 
 
 def flow_charts(baseline, coupled, unit, early):
-    fig = time_figure(("계통·노심 합계 (kg/s)", "평균·고온 (kg/s)", "우회 통로 (kg/s)"), unit, events(coupled))
+    fig = time_figure(("계통·노심 합계 (kg/s)", "연료 유로 (kg/s)", "우회 통로 (kg/s)"), unit, events(coupled))
     compare(fig, 1, baseline, coupled, "primary_flow_kg_s", "주순환", unit, COLORS[0])
     compare(fig, 1, baseline, coupled, "core_flow_kg_s", "노심 입구 합계", unit, COLORS[1])
-    if coupled.summary["case"] == "s1b":
+    if coupled.has_scs:
         compare(fig, 1, baseline, coupled, "scs_flow_kg_s", "SCS", unit, COLORS[2])
+    fuel_nodes = set(fuel_channels(coupled.geometry).values())
     for i, node in enumerate(coupled.geometry["core_flow_paths"]):
-        row = 2 if i < 2 else 3
+        row = 2 if node in fuel_nodes else 3
         color = COLORS[i % len(COLORS)]
         title = f"{path_name(coupled.geometry, node)} {node}"
         compare(fig, row, baseline, coupled, f"core_flow.{node}.inlet_kg_s", title, unit, color)
@@ -219,7 +227,7 @@ def heat_charts(baseline, coupled, unit, early):
     for key, label, color in (("power_W", "원자로 출력", COLORS[1]), ("sg_W", "SG 열제거", COLORS[0])):
         compare(fig, 1, baseline, coupled, key, label, unit, color, divisor=1e6)
     paths = [("sg_W", "SG", COLORS[0]), ("rccs_W", "RCCS", COLORS[2])]
-    if coupled.summary["case"] == "s1b":
+    if coupled.has_scs:
         paths.append(("scs_W", "SCS", COLORS[3]))
     for index, (key, title, color) in enumerate(paths):
         if index:
@@ -241,24 +249,25 @@ def rccs_charts(baseline, coupled, unit):
     return fig
 
 
-def devices(baseline, coupled, unit):
-    case = coupled.summary["case"]
-    if case == "s1b":
+def device_charts(baseline, coupled, unit):
+    if coupled.has_scs:
         fig = time_figure(("속도·개도 (%)", "장치 차압 (kPa)", "SCHE 물 온도 (K)"), unit, events(coupled))
         for key, title, color in (("device.100.speed_ratio", "주순환기 속도", COLORS[0]),
                                   ("device.350.opening", "350 체크밸브", COLORS[1]),
                                   ("device.420.opening", "420 격리밸브", COLORS[2])):
             compare(fig, 1, baseline, coupled, key, title, unit, color, divisor=0.01)
         for run, mode, dash in ((baseline, "단일", "dash"), (coupled, "셀별", "solid")):
-            for node, title, color, sign in (("100", "주순환기 수두", COLORS[0], 1), ("350", "350 밸브 손실", COLORS[1], -1),
-                                             ("410", "정지냉각 순환기 수두", COLORS[2], 1), ("420", "420 밸브 손실", COLORS[3], -1)):
+            for node, title, color, sign in (("100", "주순환기 수두", COLORS[0], 1), ("350", "350 밸브 차압", COLORS[1], -1),
+                                             ("410", "정지냉각 순환기 수두", COLORS[2], 1), ("420", "420 밸브 차압", COLORS[3], -1)):
+                if f"device.{node}.inlet_Pa" not in run.values:
+                    continue
                 dp = run.values[f"device.{node}.outlet_Pa"] - run.values[f"device.{node}.inlet_Pa"]
                 line(fig, 2, run, sign * dp / 1000, f"{title} · {mode}", unit, color, dash=dash)
         for i, color in enumerate(COLORS[:2], start=1):
             compare(fig, 3, baseline, coupled, f"sche.920.outlet.{i}_K", f"냉각수 셀 {i} 출구", unit, color)
-        return "밸브·순환기·SCHE", "순환기 수두는 출구압 − 입구압이고, 밸브 손실은 입구압 − 출구압이다.", fig
+        yield "device", "밸브·순환기·SCHE", "순환기 수두는 출구압 − 입구압이고, 밸브 차압은 입구압 − 출구압이다.", fig
 
-    if case == "s2":
+    if "relief_inlet_Pa" in coupled.values:
         fig = time_figure(("릴리프 압력 (MPa)", "개방 상태 (0/1)", "방출률 (kg/s)", "누적 방출 (kg)"), unit, events(coupled))
         line(fig, 1, coupled, coupled.values["relief_inlet_Pa"] / 1e6, "110번 릴리프 입구 · 셀별", unit, COLORS[0])
         line(fig, 1, baseline, baseline.values["pressure_Pa"] / 1e6, "릴리프 판정 압력 · 단일", unit, COLORS[0], dash="dash")
@@ -271,8 +280,7 @@ def devices(baseline, coupled, unit):
             line(fig, 2, run, "relief_open", f"릴리프 개방 · {mode}", unit, COLORS[3], dash=dash, shape="hv")
         compare(fig, 3, baseline, coupled, "vent_kg_s", "방출률", unit, COLORS[2])
         compare(fig, 4, baseline, coupled, "vented_kg", "누적 방출 질량", unit, COLORS[2])
-        return "릴리프 밸브", "설정선은 입력 덱의 개방·재착좌 값이고, 1은 해당 저장 시각의 개방 상태를 뜻한다.", fig
-    return None
+        yield "relief", "릴리프 밸브", "설정선은 입력 덱의 개방·재착좌 값이고, 1은 해당 저장 시각의 개방 상태를 뜻한다.", fig
 
 
 def solver_charts(baseline, coupled, unit):
@@ -292,8 +300,11 @@ def axial_charts(coupled, unit, early):
     groups = core_tracks(coupled.geometry, axial_materials(coupled.geometry, coupled.directory))
     pressure_nodes = coupled.geometry["core_flow_paths"]
     tracks = [track for group in groups.values() for track in group if track.hydraulic_node in pressure_nodes]
-    first, second = list(groups.values())[:2]
-    solids = list(zip(("평균 컴팩트", "평균 블록", "고온 컴팩트", "고온 블록"), [*first[:2], *second[:2]]))
+    solids = []
+    for role, node in fuel_channels(coupled.geometry).items():
+        fuel, block, _ = groups[f"{role.title()} · {node}"]
+        label = path_name(coupled.geometry, node)
+        solids.extend(((f"{label} 컴팩트", fuel), (f"{label} 블록", block)))
     events_to_sample = [0, early / 4, early, times[-1] / 2, times[-1]]
     events_to_sample.extend(coupled.summary["peaks"][name]["time_s"] for name in ("fuel_center_K", "vessel_K"))
     indices = sorted({int(np.argmin(abs(times - t))) for t in events_to_sample})
@@ -409,11 +420,9 @@ def case_page(path, baseline, coupled):
     ]
     if "rccs_air_out_K" in coupled.values:
         figures.append(("rccs", "RCCS 공기 상태", "자연통풍 공기 유량과 패널 유로 출구 온도다.", rccs_charts(baseline, coupled, unit)))
-    equipment = devices(baseline, coupled, unit)
-    if equipment is not None:
-        figures.append(("device", *equipment))
+    figures.extend(device_charts(baseline, coupled, unit))
     figures.extend([
-        ("axial", "축 방향 분포", "저장 시각을 선택하면 평균·고온·우회유로의 헬륨과 연료·블록 분포를 같은 셀 중심 고도로 볼 수 있다.", axial_charts(coupled, unit, early)),
+        ("axial", "축 방향 분포", "저장 시각을 선택하면 연료·우회유로의 헬륨과 컴팩트·블록 분포를 같은 셀 중심 고도로 볼 수 있다.", axial_charts(coupled, unit, early)),
         ("solver", "저장 간격과 질량수지", "저장 간격은 인접한 결과 행 사이의 시간이다. 한 저장 구간에 여러 계산 스텝이 포함될 수 있다. 질량 편차는 계통 재고와 누적 방출의 합에서 초기 재고를 뺀 값이다.",
          solver_charts(baseline, coupled, unit)),
     ])
