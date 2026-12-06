@@ -8,7 +8,7 @@ MHTGR-350의 정상상태와 사고 과도를 계산하는 minilite 기반 열�
 
 `python -m htgr_lite S-primary --output output/primary`는 같은 용기를 순환기와 증기발생기가 있는 1차계통에 연결해 150시간 계산합니다. [연결 구성과 사고 조건](htgr_lite/README.md#s-primary-1차계통-연결)
 
-교차덕트는 고온관과 저온 환형로 각각 축방향 4셀, 용기 측벽은 높이별로 두께 방향 1셀입니다. INL 정격값과 시간별 판독값은 벤치마크 자료에, 사고별 경계조건과 조사보고서는 시나리오 자료에 모았습니다. [벤치마크 자료](benchmarks/) · [시나리오 자료](scenarios/)
+교차덕트는 고온관과 저온 환형로 각각 축방향 4셀, 용기 측벽은 높이별로 두께 방향 1셀입니다. 사고별 실행 조건은 공통 입력 덱의 `case` 카드에서 읽습니다. [벤치마크 자료](benchmarks/)
 
 저장소 루트에서 Python 3.10 이상으로 실행합니다.
 
@@ -22,4 +22,4 @@ python -m htgr_lite.plot_results output/primary/s-primary --geometry system-temp
 
 기본 결과 경로는 `htgr_lite/outputs/<사례>/`입니다. `--output`으로 다른 출력 루트를 지정할 수 있습니다. 계산으로 생성하는 이력, 요약 JSON, 그림은 Git에서 제외합니다. [입력 형식과 결과 항목](htgr_lite/README.md)
 
-S2 노드화도가 필요하면 저장소 루트에서 `python -m htgr_lite.s2_nodal_diagram`을 실행합니다. 기본·보완형 SVG 두 장은 `output/diagrams/`에 생성됩니다.
+Python에서는 `htgr_lite.plot_results.write_plots`에 결과 폴더를 전달하면 시간 그래프와 3D 뷰를 HTML로 저장하고 생성한 파일 경로를 돌려줍니다.

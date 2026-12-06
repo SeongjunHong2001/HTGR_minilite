@@ -248,14 +248,95 @@ def set_3d_layout(fig, updates, time, time_unit, title, caption):
                                     pad=dict(t=10), len=0.92, x=0.04, y=0.04)])
 
 
+GEOMETRY_MODES = ("system-temperature", "temperature", "coolant-temperature", "pressure", "power")
+
+
+def write_plots(directory, *, columns=None, modes=(), time_unit="s", frames=60, output=None):
+    """Write HTML plots from one result directory and return the generated paths."""
+    directory = Path(directory)
+    output = directory / "plots" if output is None else Path(output)
+    modes = (modes,) if isinstance(modes, str) else tuple(modes)
+    if isinstance(columns, str):
+        columns = [columns]
+    if frames < 2 or time_unit not in SECONDS_PER_UNIT:
+        raise ValueError("Use at least two frames and a supported time unit (s, min, h)")
+    if any(mode not in GEOMETRY_MODES for mode in modes):
+        raise ValueError(f"Available geometry modes: {', '.join(GEOMETRY_MODES)}")
+    system_only = set(modes) == {"system-temperature"} and columns is None
+    if system_only:
+        history, temperatures, legacy = sampled_system_history(directory, frames)
+    else:
+        history = read_history(directory / "history.csv")
+        temperatures, legacy = {}, True
+    time = history.pop("time_s")
+    if not np.isfinite(time).all() or np.any(np.diff(time) <= 0):
+        raise ValueError("time_s must be finite and strictly increasing")
+    temperature_time = time
+    has_cell_history = (directory / "cell_history.npz").is_file()
+    cell_time_series = has_cell_history and columns is not None
+    temperature_geometry = bool({"system-temperature", "temperature", "coolant-temperature"}.intersection(modes))
+    if not system_only and (cell_time_series or temperature_geometry):
+        temperature_time, temperatures, legacy = read_temperatures(directory, time)
+
+    data = history | ({} if legacy else temperatures)
+    paths = []
+    plots = {}
+    if columns or not modes:
+        selected = columns or [name for name in DEFAULT_Y if name in data]
+        missing = [name for name in selected if name not in data]
+        if missing or not selected:
+            raise ValueError(f"No numeric time series for {', '.join(missing) or 'the default columns'}. "
+                             "Use --list to find available columns.")
+        plots["time_history"] = time_plot(directory.name, time, data, selected, time_unit)
+
+    if modes:
+        geometry = json.loads((directory / "geometry.json").read_text(encoding="utf-8"))
+        for mode in dict.fromkeys(modes):
+            times = time if mode in ("power", "pressure") else temperature_time
+            indices = np.linspace(0, len(times) - 1, min(len(times), frames), dtype=int)
+            if mode == "system-temperature":
+                scene = plant_scene(geometry, axial_materials(geometry, directory), temperatures)
+                series = temperature_series(directory.name, times, temperatures, indices, time, history)
+                series.update(timeUnit=time_unit, endpoints=legacy)
+                output.mkdir(parents=True, exist_ok=True)
+                path = output / "geometry_system_temperature.html"
+                write_plant_view(path, scene, series)
+                paths.append(path.resolve())
+                continue
+            elif mode == "temperature":
+                fig, updates = reactor_mesh(geometry, temperatures, indices, directory)
+                title = "Core temperature and nodalization"
+                caption = "Model elevations on both panels · Path spacing is schematic · Hover to inspect a cell"
+                if "vessel_extensions" not in geometry:
+                    caption += " · Archived geometry shows the riser-height vessel wall"
+            elif mode == "power":
+                fig, updates = power_mesh(geometry, history["power_W"], indices)
+                title = "Fuel power by ring and elevation"
+                caption = "Integrated MW per fuel cell · Color scale fixed for all times"
+            else:
+                fig, updates, caption = hydraulic_plot(geometry, mode, history if mode == "pressure" else temperatures,
+                                                       indices)
+                title = "Hydraulic pressure" if mode == "pressure" else "Coolant temperature"
+            if legacy and mode in ("temperature", "coolant-temperature"):
+                caption += " · Saved endpoints"
+            set_3d_layout(fig, updates, times[indices], time_unit, f"{directory.name} · {title}", caption)
+            plots[f"geometry_{mode.replace('-', '_')}"] = fig
+
+    output.mkdir(parents=True, exist_ok=True)
+    for name, fig in plots.items():
+        path = output / f"{name}.html"
+        fig.write_html(path, auto_play=False, config=dict(displaylogo=False, scrollZoom=True))
+        paths.append(path.resolve())
+    return paths
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", nargs="?", default="s0-loop", type=Path,
                         help="case name under htgr_lite/outputs or path to a result directory")
     parser.add_argument("--y", nargs="+", metavar="COLUMN", help="numeric columns to plot against time")
     parser.add_argument("--list", nargs="?", const="", metavar="FILTER", help="list numeric columns (optional text filter)")
-    parser.add_argument("--geometry", nargs="+", choices=("system-temperature", "temperature", "coolant-temperature",
-                                                         "pressure", "power"),
+    parser.add_argument("--geometry", nargs="+", choices=GEOMETRY_MODES,
                         help="create one or more interactive 3D views")
     parser.add_argument("--time-unit", choices=SECONDS_PER_UNIT, default="s")
     parser.add_argument("--frames", type=int, default=60, help="maximum saved time samples in each 3D slider")
@@ -267,79 +348,23 @@ def main(argv=None):
     directory = args.results
     if not directory.is_dir() and len(directory.parts) == 1 and not directory.anchor:
         directory = Path(__file__).resolve().parent / "outputs" / directory
-    output = args.output or directory / "plots"
     try:
-        system_only = (set(args.geometry or ()) == {"system-temperature"}
-                       and args.y is None and args.list is None)
-        if system_only:
-            history, temperatures, legacy = sampled_system_history(directory, args.frames)
-        else:
-            history = read_history(directory / "history.csv")
-            temperatures, legacy = {}, True
-        time = history.pop("time_s")
-        if not np.isfinite(time).all() or np.any(np.diff(time) <= 0):
-            raise ValueError("time_s must be finite and strictly increasing")
-        temperature_time = time
-        has_cell_history = (directory / "cell_history.npz").is_file()
-        cell_time_series = has_cell_history and (args.list is not None or args.y is not None)
-        temperature_geometry = bool({"system-temperature", "temperature", "coolant-temperature"}.intersection(args.geometry or ()))
-        if not system_only and (cell_time_series or temperature_geometry):
-            temperature_time, temperatures, legacy = read_temperatures(directory, time)
-
-        data = history | ({} if legacy else temperatures)
         if args.list is not None:
-            for name in data:
+            history = read_history(directory / "history.csv")
+            time = history.pop("time_s")
+            if not np.isfinite(time).all() or np.any(np.diff(time) <= 0):
+                raise ValueError("time_s must be finite and strictly increasing")
+            names = list(history)
+            if (directory / "cell_history.npz").is_file():
+                with np.load(directory / "cell_history.npz", allow_pickle=False) as archive:
+                    names.extend(str(name) for name in archive["names"] if name not in history)
+            for name in names:
                 if args.list.casefold() in name.casefold():
                     print(f"{name:<42} {unit(name)}".rstrip())
-            return 0
-
-        plots = {}
-        if args.y or not args.geometry:
-            selected = args.y or [name for name in DEFAULT_Y if name in data]
-            missing = [name for name in selected if name not in data]
-            if missing or not selected:
-                raise ValueError(f"No numeric time series for {', '.join(missing) or 'the default columns'}. "
-                                 "Use --list to find available columns.")
-            plots["time_history"] = time_plot(directory.name, time, data, selected, args.time_unit)
-
-        if args.geometry:
-            geometry = json.loads((directory / "geometry.json").read_text(encoding="utf-8"))
-            for mode in dict.fromkeys(args.geometry):
-                times = time if mode in ("power", "pressure") else temperature_time
-                indices = np.linspace(0, len(times) - 1, min(len(times), args.frames), dtype=int)
-                if mode == "system-temperature":
-                    scene = plant_scene(geometry, axial_materials(geometry, directory), temperatures)
-                    series = temperature_series(directory.name, times, temperatures, indices, time, history)
-                    series.update(timeUnit=args.time_unit, endpoints=legacy)
-                    output.mkdir(parents=True, exist_ok=True)
-                    path = output / "geometry_system_temperature.html"
-                    write_plant_view(path, scene, series)
-                    print(path.resolve())
-                    continue
-                elif mode == "temperature":
-                    fig, updates = reactor_mesh(geometry, temperatures, indices, directory)
-                    title = "Core temperature and nodalization"
-                    caption = "Model elevations on both panels · Path spacing is schematic · Hover to inspect a cell"
-                    if "vessel_extensions" not in geometry:
-                        caption += " · Archived geometry shows the riser-height vessel wall"
-                elif mode == "power":
-                    fig, updates = power_mesh(geometry, history["power_W"], indices)
-                    title = "Fuel power by ring and elevation"
-                    caption = "Integrated MW per fuel cell · Color scale fixed for all times"
-                else:
-                    fig, updates, caption = hydraulic_plot(geometry, mode, history if mode == "pressure" else temperatures,
-                                                           indices)
-                    title = "Hydraulic pressure" if mode == "pressure" else "Coolant temperature"
-                if legacy and mode in ("temperature", "coolant-temperature"):
-                    caption += " · Saved endpoints"
-                set_3d_layout(fig, updates, times[indices], args.time_unit, f"{directory.name} · {title}", caption)
-                plots[f"geometry_{mode.replace('-', '_')}"] = fig
-
-        output.mkdir(parents=True, exist_ok=True)
-        for name, fig in plots.items():
-            path = output / f"{name}.html"
-            fig.write_html(path, auto_play=False, config=dict(displaylogo=False, scrollZoom=True))
-            print(path.resolve())
+        else:
+            for path in write_plots(directory, columns=args.y, modes=args.geometry or (),
+                                    time_unit=args.time_unit, frames=args.frames, output=args.output):
+                print(path)
     except (OSError, ValueError, KeyError) as error:
         parser.exit(2, f"{type(error).__name__}: {error}\n")
     return 0
