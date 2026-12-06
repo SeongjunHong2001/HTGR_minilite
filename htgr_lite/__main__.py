@@ -8,31 +8,15 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from .minilite.deck import DEFAULT_DECK, Deck, number
+from .minilite.deck import DEFAULT_DECK, Deck, grid_index, number
 from .minilite.sim import Simulation
 
 
 def vessel_extension_geometry(sim):
-    riser = sim.core.riser_node
-    inlet, outlet = sim.core.vessel_faces[[0, -1]]
-    direction = np.sign(outlet - inlet)
-    bases = {}
-    for _, upstream, downstream, _, _ in sim.loop.active_connections:
-        if downstream == riser and upstream in sim.loop.cells:
-            bases[sim.loop.cells[upstream][0]] = (inlet, -direction)
-        elif upstream == riser and downstream in sim.loop.cells:
-            bases[sim.loop.cells[downstream][0]] = (outlet, direction)
     sections = {}
     for part in sim.structures:
-        if part.rpv and part.inner[0] in bases:
-            # Join the extension to the riser face connected to its coolant volume.
-            base, outward = bases[part.inner[0]]
-            fluid_z = sim.loop.z[part.inner]
-            count = len(fluid_z)
-            elevations = np.sort(base + outward * part.axial_length * np.arange(count + 1))
-            if fluid_z[-1] < fluid_z[0]:
-                elevations = elevations[::-1]
-            sections[part.name] = dict(elevations_m=elevations.tolist(), radial_faces_m=part.radial_faces.tolist(),
+        if part.vessel_elevations is not None:
+            sections[part.name] = dict(elevations_m=part.vessel_elevations.tolist(), radial_faces_m=part.radial_faces.tolist(),
                                        temperature_columns=[[sim.state_names[i] for i in row] for row in part.cells])
             if part.shield is not None:
                 shield = part.shield
@@ -50,7 +34,7 @@ def write_geometry(file, sim):
     for name in loop.cells:
         cell = geo.cells[name]
         nodes[name] = {key: value.tolist() if isinstance(value, np.ndarray) else value for key, value in cell.items()}
-    state_capacity = sim.solid_storage.secant_capacity(sim.temperature[sim.solid_cells], sim.temperature[sim.solid_cells])
+    state_capacity = sim.solid_storage.capacity(sim.temperature[sim.solid_cells])
     first_solid = sim.solid_cells.start
     devices = []
     if sim.closed:
@@ -61,11 +45,16 @@ def write_geometry(file, sim):
         devices.extend(("410", "420"))
     data = dict(
         source=str(geo.path.resolve()), model_input_sha256=getattr(sim, "model_input_sha256", None),
+        rpv_axial_links={
+            part.name: [[sim.state_names[i], sim.state_names[j], float(ua)]
+                        for i, j, ua in zip(*part.vessel_joint, strict=True)]
+            for part in sim.structures if part.vessel_joint is not None
+        },
         hydraulic_nodes=nodes, original_junctions=geo.junctions,
         active_connections=[dict(id=name, upstream=a, downstream=b, model=kind)
                             for name, a, b, kind, _ in loop.active_connections],
         active_devices=devices, core_flow_paths=list(geo.core_channels),
-        pressure_model="cell" if sim.cell_pressure else "recovered" if sim.nodal_pressure else "uniform",
+        pressure_model="recovered" if sim.nodal_pressure else "uniform",
         pressure_reference_node=sim.nodal_pressure.reference if sim.nodal_pressure else None,
         comparison_stagnant_volumes_m3={name: float(geo.cells[name]["volume"].sum())
                                         for name in geo.stagnant if name not in loop.cells},
@@ -88,6 +77,13 @@ def write_geometry(file, sim):
         vessel_radial_faces_m=sim.core.vessel_radial_faces.tolist(),
         vessel_temperature_columns=[[sim.state_names[i] for i in layer] for layer in sim.core.vessel_grid],
         vessel_extensions=vessel_extension_geometry(sim),
+        component_dimensions=dict(
+            cylinder_radii_m={w.name: w.radial_faces.tolist() for w in sim.structures if hasattr(w, "radial_faces")},
+            slabs={w.name: dict(thickness_m=w.thickness.tolist(), area_m2=w.area_in)
+                   for w in sim.structures if hasattr(w, "thickness")},
+            riser_outer_radius_m=sim.core.gap_radius, rccs_radius_m=geo.panel_radius,
+            scs=geo.scs_tube_data,
+        ),
         riser_duct_coverage_fraction=sim.core.duct_fraction,
         rccs_boundary_node=sim.core.rccs_boundary_node,
         rccs_fixed_boundary_K=sim.core.fixed_sink if sim.core.fixed else None,
@@ -123,7 +119,7 @@ def write_properties(file, sim, initial, first, last):
         gas = sim.gases[row["gas"]]
         p = row["pressure_Pa"]
         t = state[sim.gas_cells]
-        cell_pressure = np.array([row[f"pressure.{name}.Pa"] for name in sim.loop.names]) if sim.cell_pressure else np.full(len(t), p)
+        cell_pressure = np.full(len(t), p)
         fluid = gas.state(cell_pressure, t)
         writer.writerows((sample, cell, gas.name, t[i], cell_pressure[i], fluid["rho"][i], fluid["cp"][i],
                           fluid["mu"][i], fluid["k"][i]) for i, cell in enumerate(sim.loop.names))
@@ -155,10 +151,15 @@ def write_results(path, sim, initial, rows, temperatures):
     return write_final_state(path, sim, initial, rows[0], rows[-1])
 
 
-def run_to_directory(path, sim, end, dt=None, save_interval=None):
+def run_to_directory(path, sim, end, dt=None, save_interval=None, *, observations=None):
     """Stream accepted samples so long runs do not retain every state in RAM."""
     if save_interval is not None and (not np.isfinite(save_interval) or save_interval <= 0):
         raise ValueError("Save interval must be positive and finite")
+    stride = None
+    if sim.fixed_step:
+        interval = dt if dt is not None else (sim.fixed_dt or sim.grid[1][0])
+        save_interval = interval if save_interval is None else save_interval
+        stride = grid_index(save_interval, interval)
     initial = sim.temperature.copy()
     first = sim.record
     next_save = sim.t
@@ -167,16 +168,19 @@ def run_to_directory(path, sim, end, dt=None, save_interval=None):
         temp = Path(directory)
         with (temp / "history.csv").open("w", encoding="utf-8", newline="") as history, \
                 (temp / "temperature.bin").open("wb") as temperatures, (temp / "time.bin").open("wb") as times:
-            writer = csv.DictWriter(history, fieldnames=list(first))
+            extra_fields = observations(sim).keys() if observations else ()
+            writer = csv.DictWriter(history, fieldnames=[*first, *extra_fields])
             writer.writeheader()
-            for row in sim.run(end, dt):
+            for i, row in enumerate(sim.run(end, dt)):
                 t = row["time_s"]
-                if t < next_save and t != end:
+                if stride is not None and i % stride:
                     continue
-                writer.writerow(row)
+                if stride is None and t < next_save and t != end:
+                    continue
+                writer.writerow(dict(row, **observations(sim)) if observations else row)
                 times.write(np.float64(t).tobytes())
                 temperatures.write(sim.temperature.tobytes())
-                if save_interval is not None:
+                if stride is None and save_interval is not None:
                     next_save = (np.floor(t / save_interval) + 1) * save_interval
         times = np.memmap(temp / "time.bin", dtype=np.float64, mode="r")
         temperatures = np.memmap(temp / "temperature.bin", dtype=np.float64, mode="r",
@@ -188,10 +192,10 @@ def run_to_directory(path, sim, end, dt=None, save_interval=None):
             del temperatures, times
         for name in ("history.csv", "cell_history.npz"):
             (temp / name).replace(path / name)
-    return write_final_state(path, sim, initial, first, sim.record)
+    return write_final_state(path, sim, initial, first, sim.record, save_interval=save_interval)
 
 
-def write_final_state(path, sim, initial, first, last):
+def write_final_state(path, sim, initial, first, last, *, save_interval=None):
     with (path / "temperatures.csv").open("w", encoding="utf-8", newline="") as file:
         writer = csv.writer(file)
         writer.writerow(("state", "initial_K", "final_K"))
@@ -201,7 +205,7 @@ def write_final_state(path, sim, initial, first, last):
     with (path / "properties.csv").open("w", encoding="utf-8", newline="") as file:
         write_properties(file, sim, initial, first, last)
     summary = dict(
-        case=sim.name, description=sim.case["description"], input=sim.case,
+        case=sim.name, description=sim.case["description"], input=sim.case, solver="minilite-sequential-bdf1",
         duration_s=sim.t, case_duration_s=sim.duration, steps=sim.steps,
         events=sim.events, peaks=sim.peaks, conservation=sim.balances(),
         solid_properties=sim.solid_properties.describe(), coolant_ranges=sim.fluid_ranges,
@@ -209,6 +213,8 @@ def write_final_state(path, sim, initial, first, last):
                               solid="R1 AIV.1–12, minilite.core"),
         initial=first, final=last,
     )
+    if sim.fixed_step:
+        summary["time_grid"] = dict(mode="fixed", integration_dt_s=sim.fixed_dt, save_interval_s=save_interval)
     temperature_checks = {}
     for output, field in (("fuel_center_K", "fuel_limit_K"), ("vessel_K", "vessel_limit_K")):
         if field in sim.case:
@@ -224,25 +230,66 @@ def write_final_state(path, sim, initial, first, last):
     return summary
 
 
+def ring_observations(sim):
+    core = sim.core
+    grid = core.model
+    result = {}
+    for col in grid.columns:
+        f = sim.temperature[core.cells[grid.slices[col.label, "fuel"]]]
+        b = sim.temperature[core.cells[grid.slices[col.label, "block"]]][col.fuel]
+        q = grid.fuel_block_conductance(col, f, b, sim.gas, sim.pressure) * (f - b)
+        k = core.props.conductivity("fuel_compact", f)
+        center = f + q / (8 * np.pi * k * col.N_f * col.dz[col.fuel])
+        i = int(np.argmax(center))
+        result[col.label + "_center_C"] = float(center[i] - 273.15)
+        result[col.label + "_level"] = int(np.flatnonzero(col.fuel)[i] + 1)
+        result[col.label + "_fuel_to_block_W"] = float(q[i])
+        result[col.label + "_local_source_W"] = float(
+            sim.record["power_W"] * core.channel_power[col.label] * core.axial[col.fuel][i])
+    return result
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case", nargs="?", default="s0-loop")
-    parser.add_argument("--deck", type=Path, default=DEFAULT_DECK)
+    parser.add_argument("--deck", type=Path, help="override the scenario's input deck")
+    parser.add_argument("--split-central-reflector", action="store_true", help="use the split central reflector in S-core")
+    parser.add_argument("--decay", choices=("inl-proxy", "extrapolated-decay", "deck"),
+                        help="S-core shutdown power: nominal, low extrapolation, or PSID")
     parser.add_argument("--list", action="store_true", help="list valid case names")
     parser.add_argument("--inspect", action="store_true", help="show active equipment and rated conditions")
     parser.add_argument("--end", type=float, help="end time in seconds")
-    parser.add_argument("--dt", type=float, help="override the deck's time intervals in seconds")
+    parser.add_argument("--dt", type=float, help="set the time step in seconds for the whole run")
     parser.add_argument("--save-interval", type=float, help="sample output every N seconds (default: every accepted step)")
-    parser.add_argument("--cell-pressure", action="store_true", help="couple cell pressures and face momentum in helium loops")
-    parser.add_argument("--output", type=Path, help="output root (default: outputs or outputs/cell-pressure)")
+    parser.add_argument("--output", type=Path, help="output root (default: outputs)")
     args = parser.parse_args(argv)
     try:
-        deck = Deck(args.deck)
         if args.list:
+            deck = Deck(args.deck or DEFAULT_DECK)
             for name, fields in deck.cards["case"].items():
                 print(f"{name:20} {fields['description']}")
             return 0
-        sim = Simulation(deck, args.case, cell_pressure=args.cell_pressure)
+        is_core_assessment = args.case.lower() == "s-core"
+        is_primary = args.case.lower() == "s-primary"
+        if is_core_assessment:
+            from .pcc_benchmark import s_core_assessment, s_core_deck
+            decay = args.decay or "inl-proxy"
+            deck = Deck(args.deck or DEFAULT_DECK)
+            if "s-core" in deck.cards["case"]:
+                card = deck.cards["case"]["s-core"]
+                if decay != "inl-proxy":
+                    card["shutdown"] = {"deck": "shutdown-pcc-psid", "extrapolated-decay": "shutdown-pcc-low"}[decay]
+                if args.split_central_reflector:
+                    card["split_central_reflector"] = True
+            elif "pcc-42-24" in deck.cards["case"]:
+                deck = s_core_deck(decay, deck.path, split_central_reflector=args.split_central_reflector)
+            sim = Simulation(deck, "s-core")
+        else:
+            if args.split_central_reflector:
+                parser.error("--split-central-reflector is specific to S-core")
+            if args.decay:
+                parser.error("--decay is specific to S-core")
+            sim = Simulation(Deck(args.deck or DEFAULT_DECK), args.case.lower())
         if args.inspect:
             print(f"{sim.name}: {sim.case['description']}")
             print(f"Input deck: {sim.geometry.path.resolve()}")
@@ -261,23 +308,28 @@ def main(argv=None):
                 print(f"RCCS-0 boundary{node} at {sim.core.fixed_sink:g} K")
             if sim.nodal_pressure:
                 print(f"System pressure reference: {sim.nodal_pressure.reference}")
-            if sim.cell_pressure:
-                print("Pressure model: coupled helium cells and junction momentum")
             print("Active junctions:", " ".join(name for name, _, _, _, _ in sim.loop.active_connections))
             print(f"Rated flow: {sim.flow:g} kg/s, pressure: {sim.pressure:g} Pa")
             return 0
         default_output = Path(__file__).resolve().parent / "outputs"
-        if sim.cell_pressure:
-            default_output /= "cell-pressure"
         output = ((args.output or default_output) / sim.name).resolve()
+        save_interval = 600. if (is_core_assessment or is_primary) and args.save_interval is None else args.save_interval
         summary = run_to_directory(output, sim, sim.duration if args.end is None else args.end,
-                                   args.dt, args.save_interval)
+                                   args.dt, save_interval, observations=ring_observations if sim.case.get("fuel_rings") else None)
+        if is_core_assessment:
+            report = s_core_assessment(summary, decay)
+            (output / "core_assessment.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n",
+                                                        encoding="utf-8")
     except (KeyError, OSError, ValueError, TypeError, FloatingPointError, np.linalg.LinAlgError) as error:
         parser.exit(2, f"{error}\n")
     fuel, vessel = (summary["peaks"][key] for key in ("fuel_center_K", "vessel_K"))
     print(f"{sim.name}: {sim.t:g} s / {sim.steps} steps, final pressure {sim.pressure / 1e6:.5f} MPa")
-    print(f"Peak compact center {fuel['value']:.2f} K at {fuel['time_s']:g} s; "
-          f"peak vessel {vessel['value']:.2f} K at {vessel['time_s']:g} s")
+    if is_core_assessment:
+        decision = {True: "PASS", False: "FAIL", None: "PENDING"}[report["core_passed"]]
+        print(f"S-core {decision}: peak fuel {fuel['value'] - 273.15:.2f} C at {fuel['time_s']/3600:.2f} h")
+    else:
+        print(f"Peak compact center {fuel['value']:.2f} K at {fuel['time_s']:g} s; "
+              f"peak vessel {vessel['value']:.2f} K at {vessel['time_s']:g} s")
     print(output)
     return 0
 

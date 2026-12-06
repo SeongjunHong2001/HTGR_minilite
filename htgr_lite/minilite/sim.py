@@ -1,19 +1,15 @@
-"""Advance power, inventory and momentum, then solve the implicit heat block."""
+"""MiniLite transient sequence: prescribed power, fuel, flow, then coolant energy."""
 
 from bisect import bisect_right
 from dataclasses import dataclass, replace
 from math import isfinite
 
 import numpy as np
-from scipy.optimize import NoConvergence, anderson, brentq
 
-from .core import Core, Heat, SolidProperties, SolidStorage, SteamGenerator, WaterCooler, heat_capacity_secant, structures
-from .deck import DEFAULT_DECK, Deck, grid, node_id, number
-from .loop import (Air, CellPressure, CellPressureConvergenceError, Circulator, Geometry, GRAVITY, Helium,
-                   HydraulicState, Loop, NodalPressure, ParallelCore, Valve, blowdown, friction_dp)
-
-
-RELIEF_OPEN_MAX_STEP_S = 0.1
+from .core import Core, FuelStep, Heat, SolidProperties, SolidStorage, SteamGenerator, WaterCooler, structures
+from .deck import DEFAULT_DECK, Deck, grid, grid_index, node_id, number
+from .loop import (Air, Circulator, Geometry, GRAVITY, Helium,
+                   Loop, NodalPressure, ParallelCore, Valve, blowdown, friction_dp)
 
 
 @dataclass(frozen=True)
@@ -31,7 +27,7 @@ class Step:
     slsv_opening: float = 0.0
     pump_head: float | None = None
     scs_pump_heat: float = 0.0
-    hydraulic: HydraulicState | None = None
+    fuel: FuelStep | None = None
 
 
 class Simulation:
@@ -42,17 +38,29 @@ class Simulation:
         self.model_input_sha256 = deck.model_input_sha256(self.case)
         if self.case.get("fuel_rings"):
             deck = deck.with_fuel_rings()
-        cell_pressure = cell_pressure or self.case.get("cell_pressure", False)
-        if cell_pressure:
-            self.case["cell_pressure"] = True
+        if self.case.get("outer_reflector_rows"):
+            if not self.case.get("split_bypass"):
+                raise ValueError("Outer reflector rows require explicit bypass paths")
+            deck = deck.with_outer_reflector_rows()
+        if self.case.get("resolved_bypass_geometry"):
+            if not self.case.get("split_bypass"):
+                raise ValueError("Resolved bypass geometry requires split bypass paths")
+            deck = deck.with_resolved_bypass_geometry(self.case)
+        if cell_pressure or self.case.get("cell_pressure"):
+            raise ValueError("The coupled cell-pressure solver was retired; run the MiniLite case without --cell-pressure")
         self.name = case
         domain = self.case["domain"]
         if domain not in ("loop", "core"):
             raise ValueError("Case domain must be loop or core")
         self.closed = domain == "loop"
+        self.fixed_outlet_pressure = self.case.get("fixed_outlet_pressure", False)
+        if self.fixed_outlet_pressure and (not self.closed or self.case.get("nodal_pressure")
+                                           or "pressure" in self.case):
+            raise ValueError("A fixed loop outlet requires a single circuit pressure")
         plant = deck.one("plant")
         pump = deck.one("pump")
-        self.geometry = Geometry(deck, split_bypass=self.case.get("split_bypass", False))
+        self.geometry = Geometry(deck, split_bypass=self.case.get("split_bypass", False),
+                                 resistance_split=self.case.get("resolved_bypass_geometry", False))
         self.solid_properties = SolidProperties(self.case)
         stagnant = self.case.get("stagnant_volumes", "state")
         if stagnant not in ("state", "comparison_only"):
@@ -62,6 +70,10 @@ class Simulation:
             raise ValueError("An installed SCS requires a closed loop")
         self.loop = loop = Loop(deck, self.geometry, self.closed, scs_installed,
                                 include_stagnant=stagnant == "state")
+        if self.case.get("rated_bypass_at_core_dp"):
+            if not self.geometry.bypass_paths:
+                raise ValueError("Rated bypass pressure balance requires resolved bypass paths")
+            loop.rated_plenum_drop = number(loop.loss_cards["core"], "dp", strict=True)
         self.rated_power = number(plant, "power_W", strict=True)
         self.rated_pump_heat = number(pump, "heat_W") if self.closed else 0.0
         self.gases = {"helium": Helium(), "air": Air()}
@@ -69,7 +81,8 @@ class Simulation:
         self.initial_pressure = number(self.case, "pressure_Pa", default=plant["pressure_Pa"], strict=True)
         self.duration = number(self.case, "end_s", default=0.0)
         self.grid = grid(self.case)
-        self.inventory_tolerance = number(self.case, "inventory_pressure_spread", default=0.)
+        self.fixed_step = len(self.grid[0]) == 1
+        self.fixed_dt = None
         self.signals = {}
         for target in ("power", "flow", "pressure", "shutdown", "break", "scs"):
             if target in self.case:
@@ -108,14 +121,13 @@ class Simulation:
                 or (not self.closed and (self.trip >= 0 or self.sg_isolation >= 0 or self.scs_start >= 0
                                          or self.use_relief or {"break", "scs"} & self.signals.keys()))):
             raise ValueError("An open core prescribes pressure and flow. Break, SG, SCS and relief require a loop")
-        if cell_pressure and (not self.closed or "break" in self.signals or self.air_threshold):
-            raise ValueError("Cell pressure requires a closed single-species helium loop with an optional relief valve")
-        self.cell_pressure = self.hydraulic_state = self.nodal_pressure = None
-        if self.case.get("nodal_pressure", False) and not cell_pressure:
+        self.nodal_pressure = None
+        if self.case.get("nodal_pressure", False):
             if (not self.closed or self.trip >= 0 or self.check_valve or scs_installed
-                    or self.case.get("fuel_rings") or self.geometry.bypass_paths or self.case.get("parallel_core", False)
                     or (stagnant == "state" and self.geometry.stagnant)):
-                raise ValueError("Nodal pressure requires prescribed flow, Type-I bypass and comparison-only stagnant volumes")
+                raise ValueError("Nodal pressure requires a prescribed loop flow and comparison-only stagnant volumes")
+            if (self.case.get("fuel_rings") or self.geometry.bypass_paths or self.case.get("parallel_core")) and loop.rated_plenum_drop is None:
+                raise ValueError("Nodal pressure on resolved parallel channels requires their rated plenum drop")
             self.nodal_pressure = NodalPressure(deck, loop)
         self.events = {}
         self.relief_active = False
@@ -185,49 +197,37 @@ class Simulation:
         self.t = 0.0
         self.flow = loop.rated_flow
         self.pressure = self.initial_pressure
+        self.outlet_backflow_K = loop.inlet_temperature
         self._steady()
+        self.outlet_backflow_K = float(self.temperature[loop.outlet])
         fluid = self._fluid()
         loop.calibrate_losses(fluid["rho"], fluid["mu"])
         # The deck books the fully-open MLSV loss in the local inlet section.
         # Its form drop acts on the flap but is already in the momentum balance.
         section = devices["350"].get("open_loss_section") if self.mlsv else None
         self.mlsv_open_form = loop.loss_sections[section][1] if section else 0.
-        if cell_pressure:
-            self.cell_pressure = CellPressure(deck, loop, fluid["rho"], fluid["mu"], self.release_cell)
-            self._steady()
-            self.hydraulic_state = self.last_step.hydraulic
-            self.mass = float(self.hydraulic_state.mass.sum())
-            self.mass_fraction = self.hydraulic_state.mass / self.mass
-            fluid = self._fluid()
-        else:
-            self.mass_fraction = self._eos_fraction(self.temperature)
-            self.mass = self.initial_pressure / self.pressure_factor()
+        self.mass_fraction = self._eos_fraction(self.temperature)
+        self.mass = self.initial_pressure / self.pressure_factor()
         self.initial_mass = self.mass
         self.initial_energy = self.energy()
         self.circulator_rho = fluid["rho"][self.main_return_cell] if self.closed else None
         self.parallel_core = None
-        if not self.cell_pressure and (self.geometry.bypass_paths or self.case.get("parallel_core", False)):
-            self.parallel_core = ParallelCore(loop, fluid["rho"], fluid["mu"])
+        if self.geometry.bypass_paths or self.case.get("parallel_core", False):
+            self.parallel_core = ParallelCore(loop, fluid["rho"], fluid["mu"], recover_pressure=bool(self.nodal_pressure))
         self.core_flow = self.last_step.core_flow if self.nodal_pressure else loop.rated_core_flow.copy()
-        if self.cell_pressure:
-            pump_in, pump_out = self.cell_pressure.device_ports(
-                self.hydraulic_state, fluid["rho"], fluid["mu"], self.cell_pressure.main_edge)
-            self.rated_head = pump_out - pump_in
-        elif self.nodal_pressure:
-            _, pump_in, pump_out = self.nodal_pressure.pressures(self.pressure, self.face_flow, fluid["rho"], fluid["mu"])
+        if self.nodal_pressure:
+            _, pump_in, pump_out = self._nodal_pressures(fluid)
             self.rated_head = pump_out - pump_in
         else:
             self.rated_head = sum(loop.loss(self.flow, fluid["rho"], fluid["mu"])) - loop.buoyancy(fluid["rho"])
         self.net_mass = self.net_energy = self.vented = 0.0
         self.replacement_mass = self.replacement_energy = 0.0
         self.max_cell_mass_error = self.max_step_energy_error = 0.0
-        self.max_face_momentum_error = (self.hydraulic_state.momentum_error if self.hydraulic_state is not None else 0.)
-        self.step_limit = np.inf
         self.step_retries = 0
         self.min_dt = np.inf
         self.max_dt = 0.
         self.last_dt = None
-        self.coupled_history = []
+        self.energy_cells = np.setdiff1d(self.diagonal, self.core.fuel_cells)
         self.steps = 0
         self.peaks = {}
         self.fluid_ranges = {}
@@ -256,24 +256,21 @@ class Simulation:
         return self.gas.state(self._gas_pressures(), self.temperature[self.gas_cells])
 
     def _gas_pressures(self):
-        return self.hydraulic_state.pressure if self.hydraulic_state is not None else self.pressure
+        return self.pressure
 
-    def _relief_pressure(self):
-        return (float(self.hydraulic_state.pressure[self.release_cell]) if self.hydraulic_state is not None
-                else self.pressure)
-
-    def _assemble(self, step, storage, state):
+    def _assemble(self, step, storage, state, *, block_heat=None):
         loop = self.loop
         heat = Heat(self.size)
-        if step.hydraulic is None:
-            fixed_pump = self.mlsv is not None and 0 <= self.trip <= self.t
-            faces, boundary_out = loop.faces(step.flow, step.scs, storage, self.release_cell, step.release,
-                                             step.core_flow, fixed_pump=fixed_pump)
-            pressure = self.pressure
-        else:
-            faces, boundary_out = step.hydraulic.faces, 0.
-            pressure = step.hydraulic.pressure
+        fixed_pump = self.mlsv is not None and 0 <= self.trip <= self.t
+        faces, boundary_out = loop.faces(step.flow, step.scs, storage, self.release_cell, step.release,
+                                         step.core_flow, fixed_pump=fixed_pump)
+        pressure = self.pressure
         cell_flow = loop.cell_flow(faces, step.flow, boundary_out)
+        if self.fixed_outlet_pressure:
+            # The continuity tree is rooted at the vessel outlet. Its residual
+            # is the signed exchange with the pressure reservoir (outward +).
+            boundary_out = -float(storage.sum()) - step.release
+            cell_flow[loop.outlet] += abs(boundary_out) / 2
         if self.closed:
             heat.rhs[self.pump_cell] += step.pump
             self.sg.add_heat(heat, abs(step.flow) / loop.rated_flow, step.isolated, self.fixed_sg)
@@ -298,7 +295,9 @@ class Simulation:
                                                          np.full(len(cells), self.scs_sink))
                     film = h * area * loop.length[cells] / loop.length[cells].sum()
                     heat.sink(cells, 1 / (1 / ua + 1 / film), self.scs_sink, "scs")
-        exchanged = self.core.add_heat(heat, old, step.power, state, cell_flow, self.gas, pressure)
+        air_flow = self.rates["rccs_air_kg_s"] if block_heat is not None else None
+        exchanged = self.core.add_heat(heat, old, step.power, state, cell_flow, self.gas, pressure,
+                                       block_heat=block_heat, air_flow=air_flow)
         for structure in self.structures:
             structure.add_heat(heat, old, state, cell_flow, self.gas, pressure)
         return heat, faces, boundary_out, cell_flow, exchanged, water_ua
@@ -307,6 +306,13 @@ class Simulation:
         h_in = self.gas.enthalpy(self.pressure, self.loop.inlet_temperature)
         self.loop.transport(heat, faces, step.flow, bound_out, slope, intercept, h_in,
                             self.release_cell, step.release)
+        if self.fixed_outlet_pressure:
+            outlet = self.loop.outlet
+            if bound_out >= 0:
+                heat.matrix[outlet, outlet] += bound_out * slope[outlet]
+                heat.rhs[outlet] -= bound_out * intercept[outlet]
+            else:
+                heat.rhs[outlet] -= bound_out * self.gas.enthalpy(self.pressure, self.outlet_backflow_K)
 
     def _solve_heat(self, heat):
         # Eliminate the fixed-temperature columns before equilibrating the
@@ -337,6 +343,9 @@ class Simulation:
         boundary_heat = 0.0 if self.closed else (
             step.flow * self.gas.enthalpy(self.pressure, self.loop.inlet_temperature)
             - bound_out * self.gas.enthalpy(self.pressure, t_out))
+        if self.fixed_outlet_pressure:
+            donor = self.temperature[self.loop.outlet] if bound_out >= 0 else self.outlet_backflow_K
+            boundary_heat = -bound_out * self.gas.enthalpy(self.pressure, donor)
         breathing = faces[self.stagnant_edges]
         t_neighbour = self.temperature[self.loop.left[self.stagnant_edges]]
         h_up = self.gas.enthalpy(self.pressure, np.where(breathing >= 0, t_neighbour, self.stagnant_T))
@@ -352,24 +361,23 @@ class Simulation:
                           boundary_W=boundary_heat, stagnant_wall_W=wall_heat, vent_kg_s=step.release,
                           primary_flow_kg_s=step.flow, core_flow_kg_s=float(faces[self.core_feeds].sum()),
                           scs_flow_kg_s=step.scs, **exchanged)
+        if self.plenum_radiation is not None:
+            self.rates.update(self.plenum_radiation.rates(self.temperature))
+        if self.fixed_outlet_pressure:
+            self.rates["outlet_exchange_kg_s"] = bound_out
 
     def _steady(self):
         """Balance heat at the rated point and match the SG outlet temperature."""
         step = Step(self.flow, 0.0, self.rated_power, self.rated_pump_heat, 0.0)
         storage = np.zeros(len(self.loop.names))
-        pressure = np.full(len(storage), self.pressure) if self.cell_pressure else self.pressure
-        faces = self.flow * self.loop.main_route if self.cell_pressure else None
+        pressure = self.pressure
         for _ in range(140):
             temperature = self.temperature[self.gas_cells]
-            if self.cell_pressure:
-                hydraulic = self.cell_pressure.solve(self.gas, temperature, pressure, faces, main_flow=self.flow,
-                                                     reference_pressure=self.initial_pressure)
-                pressure, faces = hydraulic.pressure, hydraulic.faces
-                step = replace(step, hydraulic=hydraulic)
             state = self.gas.state(pressure, temperature)
-            if self.nodal_pressure:
-                flow = self.nodal_pressure.channel_flow(self.flow, state["rho"], state["mu"])
-                step = replace(step, core_flow=flow)
+            if self.loop.rated_plenum_drop is not None:
+                step = replace(step, core_flow=self.loop.heated_rated_flows(state))
+            elif self.nodal_pressure:
+                step = replace(step, core_flow=self.nodal_pressure.channel_flow(self.flow, state["rho"], state["mu"]))
             assembled = self._assemble(step, storage, state)
             heat, faces, out = assembled[:3]
             self._transport(heat, step, faces, out, state["cp"], np.zeros(len(storage)))
@@ -383,6 +391,8 @@ class Simulation:
                     continue
             if change < 1e-7:
                 self.temperature = updated
+                if self.loop.rated_plenum_drop is not None:
+                    self.loop.set_vessel_rated_flows(step.core_flow)
                 self._rates(step, assembled)
                 return
         raise ValueError("Rated thermal balance failed to converge")
@@ -399,15 +409,17 @@ class Simulation:
             release_area = 0.0
         return blowdown(self.mass, factor, self.gas, self.temperature[self.release_cell], release_area, back, dt)
 
-    def _step_inputs(self, end, dt, pressure_factor):
+    def _power_step(self, end):
         power_fraction = self._input("power", end, 1.0)
         if 0 <= self.scram <= self.t:
             power_fraction = self._input("shutdown", end, 1.0, origin=self.scram)
+        return self.rated_power * power_fraction
+
+    def _flow_step(self, end, dt, power, pressure_factor, state):
         flow = self._input("flow", end, 1.0) * self.loop.rated_flow
         speed = 1.0
         head = None
         mlsv_opening = self.last_step.mlsv_opening
-        state = self._fluid()
         density, mu = state["rho"], state["mu"]
         ratio = abs(flow) / self.loop.rated_flow
         pump = self.rated_pump_heat * (ratio**3 if self.sg and self.sg.model == "SG-0" else ratio)
@@ -415,25 +427,23 @@ class Simulation:
         scs = self._input("scs", end, 0.0) if scs_open else 0.0
         if 0 <= self.trip <= self.t:
             flow, speed, head, pump, mlsv_opening = self._coastdown(end, dt, density, mu, scs)
-        elif self.closed and not (self.nodal_pressure or self.cell_pressure):
+        elif self.closed and not self.nodal_pressure:
             head = (sum(self.loop.loss(flow, density, mu)) - self.loop.buoyancy(density)
                     + self.loop.inertia * (flow - self.flow) / dt)
         slsv_opening = self.slsv.advance(self.last_step.slsv_opening, float(scs_open), dt) if self.slsv else 0.0
         scs_heat = self.scs_rated_heat * (scs / self.scs_rated_flow)**3
         core_flow = None
-        if self.nodal_pressure:
-            core_flow = self.nodal_pressure.channel_flow(flow, density, mu)
-        elif self.parallel_core:
+        if self.parallel_core:
             core_flow = self.parallel_core.advance(self.core_flow, flow + scs, dt, density, mu)
-        if self.cell_pressure:
-            mass, release = self.mass, 0.
-        elif self.closed:
+        elif self.nodal_pressure:
+            core_flow = self.nodal_pressure.channel_flow(flow, density, mu, previous=self.core_flow)
+        if self.closed and not self.fixed_outlet_pressure:
             mass = self._vent(end, pressure_factor, dt)
             release = (self.mass - mass) / dt
         else:
             mass = self._input("pressure", end, self.initial_pressure) / pressure_factor
             release = 0.0
-        return Step(flow, scs, self.rated_power * power_fraction, pump, mass, release=release,
+        return Step(flow, scs, power, pump, mass, release=release,
                     isolated=0 <= self.sg_isolation <= self.t, core_flow=core_flow, speed=speed,
                     mlsv_opening=mlsv_opening, slsv_opening=slsv_opening, pump_head=head, scs_pump_heat=scs_heat)
 
@@ -450,325 +460,108 @@ class Simulation:
         rho_ratio = inlet_density / self.circulator_rho
         old_speed = self.last_step.speed
         old = self.last_step.mlsv_opening
-        if self.cell_pressure:
-            # The network solves rotor speed, flow and flap position together.
-            return self.flow, old_speed, None, 0., old
-
-        def drive(flow):
-            speed = pump.coastdown(old_speed, flow, rho_ratio, dt)
-            head = pump.head(flow, speed, rho_ratio, self.rated_head)
-            if self.mlsv is None:
-                return head
-            opening = self.mlsv.opening_at_flow(old, dt, flow, inlet_density, self.mlsv_open_form)
-            return head - self.mlsv.resistance(opening, inlet_density) * flow * abs(flow)
-
+        opening = self.mlsv.opening_at_flow(old, dt, self.flow, inlet_density, self.mlsv_open_form) if self.mlsv else old
+        speed = pump.coastdown(old_speed, self.flow, rho_ratio, dt)
+        # Treat the falling part of the pump curve as an implicit resistance.
+        # Evaluating the entire head explicitly can alternate the flow direction.
+        q_ratio = self.flow / (pump.flow * rho_ratio)
+        slope = min(0., self.rated_head / pump.flow * (pump.c1 * speed - pump.c2 * abs(q_ratio)))
+        intercept = pump.head(self.flow, speed, rho_ratio, self.rated_head) - slope * self.flow
         buoyancy -= loop.shared_inertia * (scs - self.last_step.scs) / dt
-        flow = loop.momentum(self.flow, dt, buoyancy, density, viscosity, self.check_valve and self.mlsv is None,
-                             drive=drive, scs=scs)
-        opening = self.mlsv.opening_at_flow(old, dt, flow, inlet_density, self.mlsv_open_form) if self.mlsv else old
-        speed = pump.coastdown(old_speed, flow, rho_ratio, dt)
-        power = pump.coastdown_power(old_speed, speed, dt)
-        return flow, speed, pump.head(flow, speed, rho_ratio, self.rated_head), power, opening
+        drag = self.mlsv.resistance(opening, inlet_density) if self.mlsv else 0.
+        flow = loop.momentum(self.flow, dt, buoyancy + intercept, density, viscosity, self.check_valve and self.mlsv is None,
+                             valve_drag=drag, pump_slope=slope, scs=scs)
+        return flow, speed, intercept + slope * flow, pump.coastdown_power(old_speed, speed, dt), opening
 
-    def _temperature_step(self, step, dt):
-        # Cell masses move to the ideal-gas shares of the start-of-step
-        # temperatures. The faces carry that redistribution with its enthalpy,
-        # so mass and energy stay conserved; the shares lag the gas by one step.
+    def _coolant_step(self, step, dt, state, capacity):
+        old = self.temperature
+        old_gas = old[self.gas_cells]
+        fraction = self._eos_fraction(old)
         old_mass = self.mass_fraction * self.mass
-        fraction = self._eos_fraction(self.temperature)
-        if self.closed and self.inventory_tolerance and self.last_dt and dt < self.last_dt:
-            # The unapplied inventory change accumulated over the previous accepted step.
-            # Scale its rate to this retry or event interval so storage flux stays finite.
-            fraction = self.mass_fraction + dt / self.last_dt * (fraction - self.mass_fraction)
-        storage = (fraction * step.mass - old_mass) / dt
-        state = self._fluid()
-        assembled = self._assemble(step, storage, state)
-        updated = self._energy_temperature(step, dt, fraction, old_mass, state, assembled)
-        if self.closed and self.inventory_tolerance:
-            local = fraction * self.gas.r * updated[self.gas_cells] / self.loop.volume
-            if np.ptp(local) > self.inventory_tolerance * self._pressure_factor(updated):
-                raise FloatingPointError("Lagged inventories exceed the uniform pressure spread tolerance")
-        return updated, assembled, storage, fraction
-
-    def _energy_temperature(self, step, dt, fraction, old_mass, state, assembled):
+        new_mass = fraction * step.mass
+        storage = (new_mass - old_mass) / dt
+        assembled = self._assemble(step, storage, state, block_heat=step.fuel.to_block)
         base, faces, bound_out = assembled[:3]
-        gas, old_gas = self.gas, self.temperature[self.gas_cells]
-        old_h = gas.enthalpy(self.pressure, old_gas)
-        old_solid = self.temperature[self.solid_cells]
-        trial = self.temperature
-        for _ in range(16):
-            g, s = trial[self.gas_cells], trial[self.solid_cells]
-            if gas.name == "helium":
-                slope = state["cp"]
-            else:
-                slope = heat_capacity_secant(old_gas, g, lambda t: gas.enthalpy(self.pressure, t),
-                                              lambda t: gas.cp(self.pressure, t))
-            intercept = old_h - slope * old_gas
-            solid_c = self.solid_storage.secant_capacity(old_solid, s)
-            heat = base.copy()
-            self._transport(heat, step, faces, bound_out, slope, intercept)
-            capacity = np.r_[fraction * step.mass * (slope - gas.r), solid_c]
-            storage_rhs = np.r_[old_mass * (old_h - gas.r * old_gas) - fraction * step.mass * intercept,
-                                solid_c * old_solid]
-            heat.matrix[self.diagonal, self.diagonal] += capacity / dt
-            heat.rhs += storage_rhs / dt
-            updated = self._solve_heat(heat)
-            if not np.all(np.isfinite(updated)) or min(updated) <= 0:
-                raise FloatingPointError(f"Invalid temperature at t={self.t + dt:g} s")
-            change = np.max(abs(updated - trial))
-            if change <= 2e-9:
-                return updated
-            trial = updated
-        raise FloatingPointError(f"Heat capacity update failed at t={self.t + dt:g} s (temperature change {change:g} K)")
+        heat = base.copy()
+        cp = state["cp"]
+        old_h = self.gas.enthalpy(self.pressure, old_gas)
+        intercept = old_h - cp * old_gas
+        self._transport(heat, step, faces, bound_out, cp, intercept)
+        capacity[self.gas_cells] = new_mass * (cp - self.gas.r)
+        heat.matrix[self.diagonal, self.diagonal] += capacity / dt
+        heat.rhs += capacity * old / dt
+        heat.rhs[self.gas_cells] -= storage * (old_h - self.gas.r * old_gas)
 
-    def _coupled_step(self, step, dt):
-        network, old = self.cell_pressure, self.hydraulic_state
-        inlet = self.main_return_cell
-        main_flow, pump_head = step.flow, None
-        tripped = 0 <= self.trip <= self.t
-        if tripped and (self.mlsv or not self.check_valve or step.flow != 0.):
-            main_flow = None
-            if self.circulator and "coastdown_s" not in self.case:
-                def pump_head(flow, density):
-                    ratio = density / self.circulator_rho
-                    speed = self.circulator.coastdown(self.last_step.speed, flow, ratio, dt)
-                    return self.circulator.head(flow, speed, ratio, self.rated_head)
-            else:
-                def pump_head(flow, density):
-                    return step.pump_head
-        valve_drop = None
-        moving_valve = tripped and self.mlsv and self.circulator and "coastdown_s" not in self.case
-        if self.mlsv:
-            def valve_drop(flow, density):
-                opening = (self.mlsv.opening_at_flow(self.last_step.mlsv_opening, dt, flow, density,
-                                                     self.mlsv_open_form) if moving_valve else step.mlsv_opening)
-                return self.mlsv.resistance(opening, density) * flow * abs(flow)
-        release_area = self.relief_area if self.relief_active else 0.
-        gas_temperature = self.temperature[self.gas_cells]
-        pressure, faces = old.pressure, old.faces
-        seed = gas_temperature
-        if len(self.coupled_history) == 2:
-            # Extrapolate only the starting guess. All three balances still
-            # have to meet their original tolerances at the new time.
-            (h0, older), (h1, previous) = self.coupled_history
-            if dt <= 2 * min(h0, h1):
-                current = (gas_temperature, pressure, faces)
-                guesses = []
-                for now, last, first in zip(current, previous, older, strict=True):
-                    slope = (now - last) / h1
-                    curvature = (slope - (last - first) / h0) / (h0 + h1)
-                    guesses.append(now + dt * (slope + (dt + h1) * curvature))
-                if np.min(guesses[0]) > 0 and np.min(guesses[1]) > 0:
-                    seed, pressure, faces = guesses
-        solution = None
-        evaluated_temperature = None
-        tolerance = 1e-6
-
-        def energy_residual(target):
-            nonlocal pressure, faces, solution, evaluated_temperature
-            if not np.isfinite(target).all() or np.any(target <= 0.):
-                raise CellPressureConvergenceError("Invalid temperature in the coupled pressure/energy iteration")
-            if evaluated_temperature is not None and np.array_equal(target, evaluated_temperature):
-                return solution[1][self.gas_cells] - target
-            hydraulic = network.solve(self.gas, target, pressure, faces, old=old, dt=dt, main_flow=main_flow,
-                                      scs_flow=step.scs, pump_head=pump_head, valve_drop=valve_drop,
-                                      release_area=release_area, back_pressure=self.relief_back)
-            pressure, faces = hydraulic.pressure, hydraulic.faces
-            flow = float(faces[network.main_edge])
-            state = self.gas.state(pressure, gas_temperature)
-            pump, speed = step.pump, step.speed
-            density = hydraulic.mass[inlet] / self.loop.volume[inlet]
-            if tripped and self.circulator and "coastdown_s" not in self.case:
-                speed = self.circulator.coastdown(self.last_step.speed, flow, density / self.circulator_rho, dt)
-                pump = self.circulator.coastdown_power(self.last_step.speed, speed, dt)
-            elif tripped:
-                pump = self.rated_pump_heat * step.speed**2 * max(0., flow / self.loop.rated_flow)
-            mass = float(hydraulic.mass.sum())
-            opening = (self.mlsv.opening_at_flow(self.last_step.mlsv_opening, dt, flow, density,
-                                                 self.mlsv_open_form) if moving_valve else step.mlsv_opening)
-            head = pump_head(flow, density) if pump_head else step.pump_head
-            current = replace(step, flow=flow, mass=mass, speed=speed, pump=pump, pump_head=head, mlsv_opening=opening,
-                              release=hydraulic.release, hydraulic=hydraulic)
-            fraction = hydraulic.mass / mass
-            storage = (hydraulic.mass - old.mass) / dt
-            assembled = self._assemble(current, storage, state)
-            updated = self._energy_temperature(current, dt, fraction, old.mass, state, assembled)
-            solution = current, updated, assembled, storage, fraction
-            evaluated_temperature = target.copy()
-            return updated[self.gas_cells] - target
-
-        try:
-            first_residual = energy_residual(seed)
-        except (FloatingPointError, np.linalg.LinAlgError):
-            if seed is gas_temperature:
-                raise
-            seed, pressure, faces = gas_temperature, old.pressure, old.faces
-            first_residual = energy_residual(seed)
-        if np.max(abs(first_residual)) <= tolerance:
-            return solution
-        try:
-            target = anderson(energy_residual, seed, alpha=0.5, M=5, f_tol=tolerance,
-                              maxiter=30, line_search=None)
-        except NoConvergence as error:
-            raise CellPressureConvergenceError(f"Cell pressure/energy coupling failed at t={self.t + dt:g} s") from error
-        # Evaluate the accepted state because the nonlinear solver can make trial calls.
-        energy_residual(target)
-        return solution
-
-    def _open_pressure_step(self, step, dt, target):
-        # The open-core inventory is set by its pressure boundary. Rebalance only
-        # this scalar if the new energy solution changes the gas temperature.
-        def evaluate(mass):
-            trial = replace(step, mass=mass)
-            result = self._temperature_step(trial, dt)
-            return mass * self._pressure_factor(result[0]) / target - 1, (trial, *result)
-
-        residual, result = evaluate(step.mass)
-        if abs(residual) < 1e-10:
-            return result
-
-        # The ideal-gas estimate is normally close. Try a few local secant
-        # updates before evaluating wide brackets with unphysical trial flows.
-        previous_mass, previous_residual = step.mass, residual
-        candidate = step.mass / (1 + residual)
-        for _ in range(5):
-            if not 0.5 * step.mass < candidate < 2 * step.mass:
-                break
-            current_residual, current = evaluate(candidate)
-            if abs(current_residual) < 1e-10:
-                return current
-            difference = current_residual - previous_residual
-            if difference == 0:
-                break
-            correction = current_residual * (candidate - previous_mass) / difference
-            previous_mass, previous_residual = candidate, current_residual
-            candidate -= correction
-
-        def pressure_residual(mass):
-            return evaluate(mass)[0]
-
-        multiplier = 0.5 if residual > 0 else 2.0
-        other = step.mass * multiplier
-        for _ in range(12):
-            if residual * pressure_residual(other) <= 0:
-                lower, upper = sorted((step.mass, other))
-                mass = brentq(pressure_residual, lower, upper, xtol=step.mass * 1e-11)
-                return evaluate(mass)[1]
-            other *= multiplier
-        raise FloatingPointError(f"Open-core pressure balance failed at t={self.t + dt:g} s")
+        # Compacts have already transferred their heat to the graphite. Only
+        # gas cells and passive structures participate in this linear solve.
+        cells = self.energy_cells
+        heat.matrix = heat.matrix[np.ix_(cells, cells)]
+        heat.rhs = heat.rhs[cells]
+        updated = np.empty_like(old)
+        updated[self.core.fuel_cells] = step.fuel.temperature
+        updated[cells] = self._solve_heat(heat)
+        # The matrix gives a heat increment C(old) ΔT. Read its temperature
+        # from the same specific-energy table used by the conservation ledger.
+        stored = updated.copy()
+        solid = self.solid_cells
+        stored[solid] = self.solid_storage.stored_temperature(old[solid], updated[solid])
+        if self.gas.name == "air":
+            stored[self.gas_cells] = self.gas.stored_temperature(self.pressure, old_gas, updated[self.gas_cells])
+        if not np.isfinite(stored).all() or min(stored) <= 0:
+            raise FloatingPointError("Invalid temperature after coolant energy update")
+        return step, updated, stored, assembled, storage, fraction
 
     def _step_solution(self, end, pressure_factor):
         dt = end - self.t
-        step = self._step_inputs(end, dt, pressure_factor)
-        if self.cell_pressure:
-            return self._coupled_step(step, dt)
-        if self.closed:
-            return step, *self._temperature_step(step, dt)
-        target = self._input("pressure", end, self.initial_pressure)
-        return self._open_pressure_step(step, dt, target)
-
-    def _relief_crossing(self, end, solution, pressure_factor):
-        """Locate an opening or reseating event without committing trial states."""
-        threshold = self.relief_close if self.relief_active else self.relief_open
-        direction = 1 if self.relief_active else -1
-
-        def residual(candidate):
-            step, temperature, *_ = candidate
-            pressure = (step.hydraulic.pressure[self.release_cell] if step.hydraulic is not None
-                        else step.mass * self._pressure_factor(temperature))
-            return direction * (pressure - threshold)
-
-        upper_residual = residual(solution)
-        if upper_residual > 0:
-            return end, solution
-        # Illinois false position. A nonpositive upper residual ensures that
-        # the accepted step triggers the existing valve-state update.
-        lower, upper = self.t, end
-        lower_weight = direction * (self._relief_pressure() - threshold)
-        upper_weight = upper_residual
-        moved = None
-        for _ in range(60):
-            if upper_residual >= -1e-8 * threshold or upper - lower <= 1e-9 * max(1.0, upper):
-                break
-            time = upper - upper_weight * (upper - lower) / (upper_weight - lower_weight)
-            if not lower < time < upper:
-                time = (lower + upper) / 2
-            candidate = self._step_solution(time, pressure_factor)
-            value = residual(candidate)
-            if value <= 0:
-                upper, upper_residual, upper_weight = time, value, value
-                solution = candidate
-                if moved == "upper":
-                    lower_weight /= 2
-                moved = "upper"
-            else:
-                lower, lower_weight = time, value
-                if moved == "lower":
-                    upper_weight /= 2
-                moved = "lower"
-        return upper, solution
+        power = self._power_step(end)
+        state = self._fluid()
+        capacity = np.zeros(self.size)
+        capacity[self.solid_cells] = self.solid_storage.capacity(self.temperature[self.solid_cells])
+        fuel = self.core.step_fuel(dt, power, self.temperature, capacity, self.gas, self.pressure)
+        step = self._flow_step(end, dt, power, pressure_factor, state)
+        return self._coolant_step(replace(step, fuel=fuel), dt, state, capacity)
 
     def step(self, end):
-        """Advance to an explicitly requested step end, resolving relief events and retries."""
+        """Advance to a requested time using the case's integration grid."""
         if not isfinite(end - self.t) or end <= self.t:
             raise ValueError("Step end must be after current time")
-        while self.t < end:
-            self._advance(end)
+        for _ in self.run(end):
+            pass
 
     def _advance(self, end):
-        if self.relief_active:
-            # Update gas temperature and discharge during the brief venting interval.
-            end = min(end, self.t + RELIEF_OPEN_MAX_STEP_S)
-        pressure_factor = self.pressure_factor()
-        step_limit = self.step_limit
-        end = min(end, self.t + step_limit)
-        while True:
-            try:
-                solution = self._step_solution(end, pressure_factor)
-                if self.use_relief:
-                    end, solution = self._relief_crossing(end, solution, pressure_factor)
-                break
-            except (FloatingPointError, np.linalg.LinAlgError) as error:
-                step_limit = (end - self.t) / 2
-                if step_limit <= np.spacing(max(1., self.t)) or self.t + step_limit <= self.t:
-                    raise FloatingPointError(f"No converged representable step at t={self.t:g} s: {error}") from error
-                end = self.t + step_limit
-                self.step_retries += 1
-        self.step_limit = step_limit * 1.5
-
+        try:
+            solution = self._step_solution(end, self.pressure_factor())
+        except (FloatingPointError, np.linalg.LinAlgError) as error:
+            raise FloatingPointError(f"Fixed step {self.t:g} -> {end:g} s failed: {error}") from error
         dt = end - self.t
         self.last_dt = dt
         self.min_dt = min(self.min_dt, dt)
         self.max_dt = max(self.max_dt, dt)
         original_energy = self.energy()
-        step, updated, assembled, storage, fraction = solution
+        step, linear, stored, assembled, storage, fraction = solution
         _, faces, boundary_out, *_ = assembled
-        if self.hydraulic_state is not None:
-            self.coupled_history.append((dt, (self.temperature[self.gas_cells], self.hydraulic_state.pressure,
-                                              self.hydraulic_state.faces)))
-            self.coupled_history = self.coupled_history[-2:]
-        self.temperature = updated
+        self.temperature = linear
         self.mass_fraction = fraction
-        self.hydraulic_state = step.hydraulic
         self._rates(step, assembled)
         r = self.rates
         power_balance = (r["power_W"] + r["pump_W"] + r["scs_pump_W"] + r["boundary_W"] + r["stagnant_wall_W"]
                          - r["sg_W"] - r["rccs_W"] - r["scs_W"] - r["vent_W"])
+        self.temperature = stored
+        prescribed = self._input("pressure", end, self.initial_pressure)
         self.t, self.flow, self.mass = float(end), step.flow, step.mass
         if step.core_flow is not None:
             self.core_flow = step.core_flow
-        self.pressure = self.mass * self.pressure_factor()
+        self.pressure = (self.mass * self.pressure_factor() if self.closed and not self.fixed_outlet_pressure
+                         else prescribed)
         self.vented += step.release * dt
         self.net_energy += power_balance * dt
-        self.net_mass += ((0.0 if self.closed else step.flow - boundary_out) - step.release) * dt
+        inlet_flow = 0.0 if self.closed else step.flow
+        self.net_mass += (inlet_flow - boundary_out - step.release) * dt
         cell_mass_error = self.loop.balance(faces) - storage
         cell_mass_error[self.release_cell] -= step.release
-        if not self.closed:
-            cell_mass_error[self.loop.inlet] += step.flow
-            cell_mass_error[self.loop.outlet] -= boundary_out
+        cell_mass_error[self.loop.inlet] += inlet_flow
+        cell_mass_error[self.loop.outlet] -= boundary_out
         self.max_cell_mass_error = max(self.max_cell_mass_error, float(np.max(abs(cell_mass_error))))
-        if self.hydraulic_state is not None:
-            self.max_face_momentum_error = max(self.max_face_momentum_error, self.hydraulic_state.momentum_error)
         defect = self.energy() - original_energy - power_balance * dt
         self.max_step_energy_error = max(self.max_step_energy_error, abs(defect) / (self.rated_power * dt))
         self.steps += 1
@@ -790,7 +583,7 @@ class Simulation:
             if self.scram_delay == 0:
                 self.events["scram"] = self.scram
         if self.use_relief:
-            pressure = self._relief_pressure()
+            pressure = self.pressure
             if self.relief_active and pressure <= self.relief_close:
                 self.relief_active = False
                 self.events.setdefault("relief_closed", []).append(self.t)
@@ -816,15 +609,6 @@ class Simulation:
                         and np.max(local_pressure) <= self.gas.valid_p_Pa[1]
                         and self.gas.valid_T_K[0] <= np.min(fluid["T_bulk"])
                         and np.max(fluid["T_bulk"]) <= self.gas.valid_T_K[1])
-        plenum = {}
-        if self.plenum_radiation is not None:
-            _, radiation, surface = self.plenum_radiation.evaluate(self.temperature, fluid, self.cell_flow, self.gas)
-            plenum = dict(plenum_floor_radiation_W=float(sum(radiation[:-2])),
-                          plenum_roof_radiation_in_W=float(-radiation[-2]),
-                          plenum_side_radiation_in_W=float(-radiation[-1]),
-                          plenum_roof_hot_face_K=float(surface[-2]), plenum_side_hot_face_K=float(surface[-1]))
-            if getattr(self.plenum_radiation, "floor_length", None) is not None:
-                plenum["plenum_floor_convection_to_gas_W"] = float(self.plenum_radiation.floor_convection_W.sum())
         return dict(time_s=self.t, pressure_Pa=self.pressure, gas=self.gas.name,
                     inventory_kg=self.mass, vented_kg=self.vented,
                     comparison_stagnant_kg=self.stagnant_comparison_volume * self.pressure / (self.gas.r * self.stagnant_T),
@@ -840,12 +624,16 @@ class Simulation:
                     primary_friction_Pa=friction, primary_form_loss_Pa=form,
                     primary_buoyancy_Pa=loop.buoyancy(fluid["rho"]),
                     sg_isolated=0 <= self.sg_isolation <= self.t,
-                    relief_open=self.relief_active, **plenum, **self.rates, **self.hydraulic_observation(fluid))
+                    relief_open=self.relief_active, **self.rates, **self.hydraulic_observation(fluid))
 
     def _fuel_reynolds(self, reynolds):
         channels = self.geometry.fuel_channels
         labels = ("average",) if "average" in channels else channels
         return {f"max_core_{label}_Re": float(np.max(reynolds[self.loop.cells[channels[label]]])) for label in labels}
+
+    def _nodal_pressures(self, fluid):
+        drop = self.parallel_core.cell_drop if self.parallel_core else None
+        return self.nodal_pressure.pressures(self.pressure, self.face_flow, fluid["rho"], fluid["mu"], drop)
 
     def hydraulic_observation(self, fluid):
         """Report signed junction fluxes and the solved zero-volume device port drops."""
@@ -856,11 +644,8 @@ class Simulation:
             for edge in np.flatnonzero(mask):
                 name = self.geometry.core_channels[loop.core_edge_channel[edge]]
                 out[f"core_flow.{name}.{kind}_kg_s"] = float(self.face_flow[edge])
-        if self.cell_pressure:
-            out.update(self._coupled_pressure_observation(fluid))
-        elif self.nodal_pressure:
-            pressure, inlet, outlet = self.nodal_pressure.pressures(
-                self.pressure, self.face_flow, fluid["rho"], fluid["mu"])
+        if self.nodal_pressure:
+            pressure, inlet, outlet = self._nodal_pressures(fluid)
             out.update({f"pressure.{name}.Pa": float(value)
                         for name, value in zip(loop.names, pressure, strict=True)})
             pump_id = self.main_pump_id
@@ -879,7 +664,7 @@ class Simulation:
             if self.mlsv:
                 out.update({"device.350.opening": step.mlsv_opening,
                             "device.350.inlet_Pa": self.pressure, "device.350.outlet_Pa": inlet})
-        if self.slsv and not self.cell_pressure:
+        if self.slsv:
             cells = self.scs_cooler.cells if self.scs_cooler else loop.cells[self.geometry.scs_node]
             density, viscosity = fluid["rho"][cells], fluid["mu"][cells]
             flow = out["junction.J22.kg_s"]
@@ -913,27 +698,6 @@ class Simulation:
                 "device.420.inlet_Pa": valve_inlet, "device.420.outlet_Pa": valve_outlet,
                 "device.420.opening": opening}
 
-    def _coupled_pressure_observation(self, fluid):
-        network, state, step = self.cell_pressure, self.hydraulic_state, self.last_step
-        density, viscosity = fluid["rho"], fluid["mu"]
-        out = {f"pressure.{name}.Pa": float(value) for name, value in zip(self.loop.names, state.pressure, strict=True)}
-        up, down = network.device_ports(state, density, viscosity, network.main_edge)
-        if self.mlsv:
-            drop = self.mlsv.resistance(step.mlsv_opening, density[self.main_return_cell]) * step.flow * abs(step.flow)
-            open_drop = self.mlsv_open_form * step.flow * abs(step.flow) / density[self.main_return_cell]
-            out.update({"device.350.opening": step.mlsv_opening,
-                        "device.350.inlet_Pa": up + open_drop, "device.350.outlet_Pa": up - drop})
-            up -= drop
-        pump = self.main_pump_id
-        out.update({f"device.{pump}.inlet_Pa": up, f"device.{pump}.outlet_Pa": down, f"device.{pump}.speed_ratio": step.speed})
-        if self.slsv:
-            edge = network.scs_edge
-            up, down = network.device_ports(state, density, viscosity, edge)
-            out.update(self._scs_ports(up, down, density[self.loop.left[edge]], step.scs))
-        if self.use_relief:
-            out["relief_inlet_Pa"] = self._relief_pressure()
-        return out
-
     def _record(self):
         row = self.observation()
         self.record = row
@@ -961,17 +725,30 @@ class Simulation:
                    replacement_mass_kg=self.replacement_mass, replacement_energy_J=self.replacement_energy,
                    step_retries=self.step_retries, min_accepted_dt_s=self.min_dt if self.steps else 0.,
                    max_accepted_dt_s=self.max_dt)
-        if self.cell_pressure:
-            out["face_momentum_error_Pa"] = self.max_face_momentum_error
-            out["cell_pressure_step_retries"] = self.step_retries
         return out
 
     def run(self, end, dt=None):
-        """Yield observations at accepted steps, with exact input and grid boundaries."""
-        if not isfinite(end) or end < self.t or (dt is not None and (not isfinite(dt) or dt <= 0)):
+        """Yield observations at every accepted step, starting with the current state."""
+        if not isfinite(end) or (dt is not None and (not isfinite(dt) or dt <= 0)):
             raise ValueError("End time must be finite and dt must be positive and finite")
-        yield self.record
         starts, steps = self.grid
+        if self.fixed_step:
+            interval = dt if dt is not None else (self.fixed_dt or steps[0])
+            if self.fixed_dt is not None and interval != self.fixed_dt:
+                raise ValueError("The time step must stay constant throughout a fixed-step run")
+            start_tick = grid_index(self.t, interval)
+            end_tick = grid_index(end, interval)
+            if end_tick < start_tick:
+                raise ValueError("End time precedes the current simulation state")
+            yield self.record
+            for tick in range(start_tick + 1, end_tick + 1):
+                self._advance(tick * interval)
+                self.fixed_dt = interval
+                yield self.record
+            return
+        if end < self.t:
+            raise ValueError("End time precedes the current simulation state")
+        yield self.record
         knots = [self.trip, self.sg_isolation, self.scs_start, self.scs_stop]
         if self.slsv:
             if self.scs_start >= 0:

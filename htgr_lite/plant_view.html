@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MHTGR-350 계통 온도</title>
+<style>
+:root{color-scheme:light;--ink:#173a40;--muted:#486367;--line:#c1cfc9;--paper:#fdfcf7;--teal:#28565a}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;background:#e8eeeb;color:var(--ink);font:14px/1.55 "Malgun Gothic","Noto Sans KR",Arial,sans-serif}
+main{max-width:1520px;margin:auto;padding:24px 32px;background:#f7f8f3;min-height:100vh}
+header{border-top:4px solid var(--teal);padding:12px 0;display:flex;align-items:center;justify-content:space-between;gap:20px}
+h1,h2,h3,p,figure{margin:0}h1{font-size:clamp(24px,3vw,38px);letter-spacing:-.055em}h2{font-size:19px}h3,summary{font-size:14px}
+button,select{font:inherit;color:var(--ink);background:var(--paper);border:1px solid #a9bcb5;border-radius:5px;padding:5px 9px}
+button,select,summary,input[type=range]{cursor:pointer}button:disabled{opacity:.45;cursor:default}
+button:focus-visible,select:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid #58898a;outline-offset:2px}
+button[aria-pressed=true]{color:white;background:var(--teal);border-color:var(--teal)}
+label{color:var(--muted);font-size:13px}input{accent-color:var(--teal)}
+nav,.group,.controls,#timing,.playline,.legend{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+nav{padding:10px 0;border-block:1px solid var(--line);justify-content:space-between}
+.group{gap:3px}.controls{gap:8px}.modes{border-left:1px solid var(--line);padding-left:10px}
+#timing{background:#e8efea;padding:10px 14px;gap:20px}.playline{flex:1;min-width:min(100%,320px)}
+#time{font-size:19px;min-width:5ch;font-variant-numeric:tabular-nums}.slide{flex:1;display:grid;min-width:90px}
+.chart{width:36%;display:flex;gap:8px;align-items:center;border-left:1px solid var(--line);padding-left:16px}
+.chart small{min-width:65px;max-width:105px;color:var(--muted)}#trace{width:100%;min-width:0;height:38px;cursor:pointer}
+#atlas{display:grid;grid-template-columns:minmax(0,1fr) minmax(230px,275px);gap:20px;margin:14px 0}
+figure{background:var(--paper);border:1px solid var(--line);border-radius:7px;overflow:hidden;align-self:start}
+canvas{width:100%;aspect-ratio:930/625;display:block;touch-action:none;cursor:grab}canvas:active{cursor:grabbing}
+.legend{padding:8px 12px;font-size:12px;justify-content:space-between;border-top:1px solid #d5dfd8}
+#colorKey,#materialsKey{display:flex;align-items:center;gap:7px}#materialsKey{flex-wrap:wrap}#materialsKey i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:3px}.gradient{display:inline-block;width:96px;height:8px;border-radius:3px;background:linear-gradient(90deg,#31537d,#4489a5 18.18%,#79b9aa 36.36%,#ebcc76 54.55%,#e28c51 72.73%,#a3353b)}
+figcaption,footer,.note{font-size:12px;color:var(--muted);line-height:1.65}figcaption{padding:0 12px 9px}
+#side>*+*{margin-top:9px}#side select{width:100%;font-size:12px}
+.panel{padding:10px 12px;border:1px solid #c4d2c9;background:#eef3ee;border-radius:5px;overflow-wrap:anywhere}
+#cellTemp{display:block;font-size:25px;font-weight:700;font-variant-numeric:tabular-nums;color:#204c52}
+#status,#heatNow{font-variant-numeric:tabular-nums}#heatNow:empty{display:none}
+.pair{display:flex;justify-content:space-between;gap:7px;border-bottom:1px solid #dce5de;padding:3px 0}.pair b{white-space:nowrap}
+details{border-top:1px solid var(--line);padding:8px 0}summary{font-weight:650;cursor:pointer}details p{margin:6px 0}
+.scroll{overflow-x:auto}table{border-collapse:collapse;font-size:12px;width:100%;font-variant-numeric:tabular-nums}
+td,th{padding:4px 8px;border-bottom:1px solid #d2ddd6;text-align:right}th:first-child,td:first-child{text-align:left}
+#channels td{padding:1px}#channels button{width:100%;border:0;padding:3px 0;font-size:12px}#channels th{text-align:center}
+#pathsBox table{max-width:770px}a{color:#285f66}footer{padding-top:8px}
+.print .interactive,.print nav,.print #flatMap,.print #pathsBox,.print .slide,.print #play{display:none}
+@media(max-width:850px){main{padding:14px}#atlas{grid-template-columns:1fr}.chart{width:100%;border:0;padding:0}header{flex-wrap:wrap;gap:4px}.modes{border:0;padding:0}}
+@media(max-width:520px){.controls{gap:5px}#timing{gap:4px}.playline{gap:6px}nav select,nav button{font-size:12px}#trace{height:30px}}
+</style>
+</head>
+<body><main>
+<header><h1>MHTGR-350 계통 온도</h1><label>계산 결과 <select id="case"></select></label></header>
+<nav aria-label="3D 도면 조작">
+  <div class="controls"><div class="group" aria-label="표시 범위"><button id="plant">전체 계통</button><button id="core">노심</button><button id="duct">교차덕트</button><button id="sg">증기발생기 (SG)</button><button id="scs">정지냉각계통</button></div>
+  <div class="group modes" aria-label="표현 방식"><button id="cells">셀 형상</button><button id="points">노드·연결선</button></div></div>
+  <div class="controls"><label>표시 대상 <select id="route"></select></label>
+  <label>색상 <select id="paint"><option value="temperature">셀 온도</option><option value="material">구조·재료</option></select></label>
+  <label><input type="checkbox" id="labels" checked>명칭</label><button id="reset">시야 초기화</button></div>
+</nav>
+<section id="timing" aria-label="저장 시각"><div class="playline"><button id="play" aria-pressed="false">▶ 재생</button><b id="time"></b>
+  <label class="slide">계산 시각<input id="slider" type="range" min="0" step="1" value="0"></label></div>
+  <div class="chart"><small id="tracePeriod"></small><svg id="trace" viewBox="0 0 500 44" preserveAspectRatio="none" aria-label="온도 이력"></svg></div></section>
+<div id="atlas"><figure><canvas id="scene" width="930" height="625" aria-label="회전 가능한 계통 온도 도면"></canvas>
+  <div class="legend"><b id="routeHelp"></b><label id="peakNav" class="interactive" hidden>피크 시점 <select id="peakJump" aria-label="피크에 가장 가까운 저장 시각"></select></label><span id="colorKey"><span id="scaleMin"></span><i class="gradient"></i><span id="scaleMax"></span></span><span id="materialsKey" hidden></span></div>
+  <figcaption id="cap"></figcaption></figure>
+  <aside id="side"><h2 id="viewTitle"></h2><p class="note" id="intro"></p>
+  <label for="node">셀·장치 선택</label><select id="node"></select>
+  <div class="panel" id="nodeInfo"><b id="cellName"></b><output id="cellTemp"></output><div class="note" id="cellDetail"></div></div>
+  <h3>선택 시각의 계통 상태</h3><div id="status"></div><div id="heatNow"></div><p id="caseNote" class="note" hidden></p>
+  <button id="unfold" class="interactive">노심 유로별 온도 펼침</button>
+  <details class="keys"><summary>형상과 배치 기준</summary>
+    <p>배관 길이와 고도, 노심과 용기 반경은 모델 치수를 사용합니다. 교차덕트 양 끝은 용기 외벽에 맞춰 배치했습니다. 플레넘은 등가 체적, 컴팩트·냉각공·우회로는 대표 부채꼴로 표시합니다.</p>
+    <p>절개 각도와 집중 상태의 방위각은 표시용입니다. 정지냉각기는 원자로 하부에 배치했습니다. 접합부와 무체적 장치의 설치 좌표는 추정 배치입니다. <a href="https://www.oecd-nea.org/upload/docs/application/pdf/2020-01/dir1/nsc-r2017-4.pdf#page=14">OECD/NEA 계통 배치도</a></p>
+  </details></aside></div>
+<details id="flatMap"><summary>노심 유로별 온도 펼침</summary><p class="note">같은 높이의 냉각재 온도(°C)입니다. 셀을 누르면 3D 도면에서 해당 유로를 볼 수 있습니다.</p><div class="scroll"><table id="channels"></table></div></details>
+<details id="pathsBox" hidden><summary>선택 시각의 열전달 경로</summary><p class="note">양수는 표의 화살표 방향입니다. 온도차는 셀 쌍의 열컨덕턴스로 가중했습니다.</p><table><thead><tr><th>열전달 경로</th><th>순열유량 (kW)</th><th>등가 온도차 (K)</th></tr></thead><tbody id="pathRows"></tbody></table></details>
+<footer>드래그로 회전하고 휠로 확대합니다. 셀을 선택하면 해당 셀의 온도 이력을 볼 수 있습니다. 슬라이더는 각 계산에서 저장한 시각을 사용합니다.</footer>
+</main>
+<script type="application/json" id="data"><!-- scene-data --></script>
+<script type="application/json" id="runs"><!-- temperature-data --></script>
+<script><!-- plant-renderer --></script>
+</body></html>

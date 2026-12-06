@@ -1,0 +1,7 @@
+﻿parameter,value,unit,spatial_max_K_reported,spatial_max_degC_calculated,source,use
+bypass_gap,2,mm,803.5,530.35,Sun 2020 slide 19,steady_state_CFD_comparison
+bypass_gap,3,mm,867.0,593.85,Sun 2020 slide 19,steady_state_CFD_comparison
+bypass_gap,4,mm,911.55,638.40,Sun 2020 slide 19,steady_state_CFD_comparison
+neutron_fluence,0,n/cm2,797.6,524.45,Sun 2020 slide 18,steady_state_CFD_comparison
+neutron_fluence,1e25,n/cm2,803.5,530.35,Sun 2020 slide 18,steady_state_CFD_comparison
+neutron_fluence,8e25,n/cm2,839.7,566.55,Sun 2020 slide 18,steady_state_CFD_comparison

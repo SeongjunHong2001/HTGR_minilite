@@ -53,6 +53,8 @@ class Run:
 
 
 def same_model(a, b):
+    if a.get("rpv_axial_links", {}) != b.get("rpv_axial_links", {}):
+        return False
     keys = ("hydraulic_nodes", "active_connections", "active_devices", "core_flow_paths",
             "core_bypass_heat_targets", "core_axial_materials", "active_heat_structures",
             "heat_structure_grid", "sg_model", "sg_area_m2", "vessel_radial_faces_m",
@@ -404,7 +406,8 @@ def case_page(path, baseline, coupled):
                            "스텝 재시도", "최종 에너지 수지 오차 (J)", "최대 접합부 잔차 (Pa)"), rows)
     timeline = " · ".join(f'{t:g} s {", ".join(labels)}' for t, labels in events(coupled))
     artifacts = " · ".join(f'<a href="3d/{case}/geometry_{mode}.html">{title}</a>' for mode, title in
-                           (("temperature", "노심 절개도"), ("coolant_temperature", "냉각재 온도 3D"), ("pressure", "셀별 압력 3D")))
+                           (("system_temperature", "계통 온도 · 셀과 노드"), ("temperature", "노심 절개도"),
+                            ("coolant_temperature", "냉각재 온도 3D"), ("pressure", "셀별 압력 3D")))
     intro = (f'<section><h2>계산 요약</h2>{summary_table}<p>셀별 압력 모드의 사건 시각 · {escape(timeline)}</p>'
              f'<p>{artifacts}</p></section>')
     figures = [
@@ -453,7 +456,7 @@ def main(argv=None):
     for a, b in pairs:
         case = b.summary["case"]
         label, unit, _ = CASES[case]
-        plot_results([str(b.directory), "--geometry", "temperature", "coolant-temperature", "pressure",
+        plot_results([str(b.directory), "--geometry", "system-temperature", "temperature", "coolant-temperature", "pressure",
                       "--time-unit", unit, "--output", str(output / "3d" / case)])
         case_page(output / f"{case}.html", a, b)
         cards.append(f'<section><h2><a href="{case}.html">{case.capitalize()} · {escape(label)}</a></h2>'

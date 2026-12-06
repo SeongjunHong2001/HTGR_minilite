@@ -1,0 +1,12 @@
+﻿time_after_shutdown_s,time_label,specified_power_fraction,percent_of_rated,power_MW_at_350MW,interpolation,basis_ko,source
+0,0 s,1,100,350,linear_to_next,팀 가정: 정지 시점 총출력,config/operation.yaml L60–68
+10,10 s,0.065,6.500,22.750,linear_to_next,PSID 붕괴열값을 지정 출력에 사용,R8 PSID Vol.1 Table 4.2-15 PDF p.346
+100,100 s,0.038,3.800,13.300,linear_to_next,PSID 붕괴열값을 지정 출력에 사용,R8 PSID Vol.1 Table 4.2-15 PDF p.346
+3600,1 h,0.015,1.500,5.250,linear_to_next,PSID 붕괴열값을 지정 출력에 사용,R8 PSID Vol.1 Table 4.2-15 PDF p.346
+18000,5 h,0.0085,0.8500,2.9750,linear_to_next,PSID 붕괴열값을 지정 출력에 사용,R8 PSID Vol.1 Table 4.2-15 PDF p.346
+36000,10 h,0.0077,0.7700,2.6950,linear_to_next,PSID 붕괴열값을 지정 출력에 사용,R8 PSID Vol.1 Table 4.2-15 PDF p.346
+72000,20 h,0.0066,0.6600,2.3100,linear_to_next,PSID 붕괴열값을 지정 출력에 사용,R8 PSID Vol.1 Table 4.2-15 PDF p.346
+108000,30 h,0.0056,0.5600,1.9600,linear_to_next,PSID 붕괴열값을 지정 출력에 사용,R8 PSID Vol.1 Table 4.2-15 PDF p.346
+864000,240 h,0.0037,0.3700,1.2950,linear_to_next,PSID 붕괴열값을 지정 출력에 사용,R8 PSID Vol.1 Table 4.2-15 PDF p.346
+8640000,2400 h,0.00097,0.09700,0.33950,linear_to_next,PSID 붕괴열값을 지정 출력에 사용,R8 PSID Vol.1 Table 4.2-15 PDF p.346
+100984320,3.2 yr,0.00004,0.00400,0.01400,last_point,PSID 붕괴열값을 지정 출력에 사용,R8 PSID Vol.1 Table 4.2-15 PDF p.346
