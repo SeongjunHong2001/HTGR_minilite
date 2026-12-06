@@ -1,3 +1,0 @@
-﻿approx_time_s,approx_peak_K,quantity,case,temperature_basis,time_basis,source,use
-216000,990,upper_plenum_volume_average,RELAP5-3D PCC cited in INL/EXT-18-51411,그림 판독,약 60 h 판독 후 s 환산,INL/EXT-18-51411 section 2.1 pp.2-3 Fig. 3,comparison_only
-241200,950,helium_entering_upper_plenum,RELAP5-3D PCC cited in INL/EXT-18-51411,본문 근삿값,원문 약 2.8 d 또는 2.4e5 s; 약 67 h 환산,INL/EXT-18-51411 section 2.1 pp.2-3 Fig. 2,comparison_only

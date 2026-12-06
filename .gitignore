@@ -3,3 +3,20 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+
+# Locally maintained research material, diagnostic reports and regression tests.
+/scenarios/S1/
+/scenarios/S2/
+/scenarios/S3/
+/htgr_lite/tests/
+/htgr_lite/plot_analysis.py
+/htgr_lite/pcc_*_audit.py
+/htgr_lite/pcc_barrel_inventory.py
+/htgr_lite/pcc_decay_comparison.py
+/htgr_lite/pcc_benchmark.py
+/htgr_lite/s_core_block_audit.py
+/htgr_lite/s2_flow_audit.py
+/htgr_lite/s2_heat_paths.py
+/htgr_lite/s2_nodal_diagram.py
+/htgr_lite/s2_reflector_view.py
+/htgr_lite/s2_reflector_view.html

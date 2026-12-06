@@ -14,7 +14,6 @@ python -m htgr_lite s0
 python -m htgr_lite s3 --end 600
 python -m htgr_lite s2 --inspect
 python -m htgr_lite feature-matrix --inspect
-python -m pytest -q htgr_lite/tests
 ```
 
 사례를 생략하면 공통 폐루프의 정상 운전 사례 `s0-loop`를 계산한다. `s0`는 노심 단독 Ex2b 검산이고, `s0-loop-nodal`은 기존 정상 노달도와 고정 열경계를 재현하는 검산이다. `--deck`으로 카드 덱, `--end`로 종료 시각, `--dt`로 시간 간격을 지정한다. 기본 결과 폴더는 `htgr_lite/outputs/<사례>/`다. [MHTGR-350 입력 덱](mhtgr350.inp)
@@ -111,7 +110,6 @@ S3 계열의 220번은 통로 6개로 구성한다. 각 통로의 헬륨은 맞�
 | `temperatures.csv` | 초기·최종 셀 온도 |
 | `summary.json` | 사건 시각, 최대·최소값, 수지 오차, 물성 적용 범위 |
 
-회귀시험은 카드 변경, 정상 초기화, S2 역류와 SG 열용량 배분, S1b 밸브·냉각수 열수지, 릴리프 밸브의 닫힘 압력과 시간 간격별 방출량, 셀 질량과 계통 압력의 이상기체 정합, S3 입력·열전도·잔열 보간·우회 통로 분할, RPV 측벽 높이와 복사 면적, RPV 반경 격자와 RCCS 공기 상태 출력을 확인한다. 독립 실행 시험은 네 계산 모듈과 덱, 실행 파일을 임시 폴더에 복사해 감압 초기 구간을 계산한다. [회귀시험](tests/test_minilite.py)
 
 ### 시간 그래프와 3D 보기
 
@@ -124,6 +122,15 @@ python -m htgr_lite.plot_results s3 --y fuel_center_K vessel_K pressure_Pa --tim
 python -m htgr_lite.plot_results s3 --geometry temperature coolant-temperature pressure --time-unit min
 python -m htgr_lite.plot_results s2 --geometry power temperature --time-unit h
 python -m htgr_lite.plot_results s1b --geometry system-temperature --time-unit min
+```
+
+다른 분석 코드에서도 같은 함수를 호출할 수 있다. `write_plots`는 생성한 HTML의 절대 경로 목록을 반환한다.
+
+```python
+from htgr_lite.plot_results import write_plots
+
+paths = write_plots("output/primary/s-primary", columns=["fuel_center_K", "vessel_K"],
+                    modes=["system-temperature"], time_unit="h")
 ```
 
 출력은 사례 폴더의 `plots/`에 저장되며 인터넷 연결 없이 브라우저에서 열 수 있다. `s3` 자리에 결과 폴더 경로를 직접 줄 수도 있다. 3D 그림은 마우스로 회전하고 아래 슬라이더로 저장 시각을 바꾼다. 색상 범위는 같은 그림 내 모든 시각에 걸쳐 고정되며, `--frames`로 슬라이더에 넣을 저장 시각의 최대 개수(기본 60)를 고른다.

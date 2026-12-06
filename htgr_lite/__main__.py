@@ -140,17 +140,6 @@ def write_properties(file, sim, initial, first, last):
                                  props.cp(material, temp), None, conductivity))
 
 
-def write_results(path, sim, initial, rows, temperatures):
-    path.mkdir(parents=True, exist_ok=True)
-    with (path / "history.csv").open("w", encoding="utf-8", newline="") as file:
-        writer = csv.DictWriter(file, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
-    np.savez_compressed(path / "cell_history.npz", time_s=[row["time_s"] for row in rows],
-                        names=sim.state_names, temperature_K=temperatures)
-    return write_final_state(path, sim, initial, rows[0], rows[-1])
-
-
 def run_to_directory(path, sim, end, dt=None, save_interval=None, *, observations=None):
     """Stream accepted samples so long runs do not retain every state in RAM."""
     if save_interval is not None and (not np.isfinite(save_interval) or save_interval <= 0):
@@ -272,7 +261,7 @@ def main(argv=None):
         is_core_assessment = args.case.lower() == "s-core"
         is_primary = args.case.lower() == "s-primary"
         if is_core_assessment:
-            from .pcc_benchmark import s_core_assessment, s_core_deck
+            from .benchmark import s_core_assessment, s_core_deck
             decay = args.decay or "inl-proxy"
             deck = Deck(args.deck or DEFAULT_DECK)
             if "s-core" in deck.cards["case"]:
