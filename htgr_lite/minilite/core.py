@@ -1,10 +1,11 @@
 """연료·흑연 물성과 열전달식. 셀과 벽의 열수지를 한 행렬로 조립한다."""
 
 from copy import copy
+from dataclasses import dataclass
 from math import acosh, log, pi, sqrt
 
 import numpy as np
-from scipy.interpolate import PchipInterpolator
+from scipy.interpolate import CubicHermiteSpline, PchipInterpolator
 from scipy.optimize import brentq
 
 from .deck import node_id, number
@@ -131,11 +132,60 @@ def effective_emissivity(eps_a, eps_b, radius_ratio):
     return 1 / (1 / eps_a + radius_ratio * (1 / eps_b - 1))
 
 
-def gap_conductance(gas, ri, ro, dz, Ta, Tb, p):
+def enclosure_gas_k(gas, p, hot, cold, width):
+    """Equivalent gas conductivity for the benchmark's vertical-gap sensitivity.
+
+    MacGregor–Emery turbulent enclosure law as discussed in ANL-GenIV-079.
+    Molecular conduction is the lower bound. Local annular use for air and
+    pressurized helium is a modeling sensitivity, not an INL input value.
+    """
+    film = (hot + cold) / 2
+    state = gas.state(p, film)
+    rayleigh = (GRAVITY * np.abs(hot - cold) * width**3 / film
+                * state["rho"]**2 * state["cp"] / (state["mu"] * state["k"]))
+    return state["k"] * np.maximum(1., 0.046 * np.cbrt(rayleigh))
+
+
+def gap_conductance(gas, ri, ro, dz, Ta, Tb, p, *, enclosure=False):
     """원통 간극의 기체 전도와 선형화한 복사 컨덕턴스."""
     t = (Ta + Tb) / 2
     eps = effective_emissivity(EMISSIVITY, EMISSIVITY, ri / ro)
-    return 2 * pi * dz * (gas.conductivity(p, t) / log(ro / ri) + 4 * STEFAN_BOLTZMANN * eps * ri * t**3)
+    k = enclosure_gas_k(gas, p, Ta, Tb, ro - ri) if enclosure else gas.conductivity(p, t)
+    return 2 * pi * dz * (k / log(ro / ri) + 4 * STEFAN_BOLTZMANN * eps * ri * t**3)
+
+
+def barrel_gap_terms(gas, pressure, ri, ro, hot, cold, enclosure, *, exact_radiation):
+    """Parallel gap coefficients on the barrel outside area, in W/(m² K)."""
+    film = (hot + cold) / 2
+    k = gas.conductivity(pressure, film)
+    conduction = k / (ri * log(ro / ri))
+    enhanced = enclosure_gas_k(gas, pressure, hot, cold, ro - ri) if enclosure else k
+    convection = (enhanced - k) / (ri * log(ro / ri))
+    radiation = STEFAN_BOLTZMANN * effective_emissivity(EMISSIVITY, EMISSIVITY, ri / ro)
+    radiation *= (hot + cold) * (hot**2 + cold**2) if exact_radiation else 4 * film**3
+    return radiation, conduction, convection
+
+
+def barrel_gap_surfaces(gas, pressure, ri, ro, barrel, vessel, rb, rv, enclosure):
+    """Eliminate both solid faces at equal heat flux, with resistances referred to barrel area."""
+    delta = barrel - vessel
+    fraction = np.ones_like(delta)  # Fraction of centre-to-centre ΔT across the gas.
+    lower, upper = np.zeros_like(delta), np.ones_like(delta)
+    for iteration in range(80):
+        flux = delta * (1 - fraction) / (rb + rv)
+        hot, cold = barrel - rb * flux, vessel + rv * flux
+        terms = barrel_gap_terms(gas, pressure, ri, ro, hot, cold, enclosure, exact_radiation=True)
+        h = sum(terms)
+        target = 1 / (1 + h * (rb + rv))
+        if np.all(np.abs(target - fraction) < 1e-10):
+            return hot, cold, terms, h * target
+        lower = np.where(fraction < target, fraction, lower)
+        upper = np.where(fraction >= target, fraction, upper)
+        if iteration < 12:
+            fraction = np.clip(target, lower, upper)
+        else:
+            fraction = (lower + upper) / 2
+    raise FloatingPointError("Barrel-to-vessel gap surface balance failed to converge")
 
 
 def axial_overlap(z_a, z_b):
@@ -150,6 +200,7 @@ class Heat:
         self.matrix = np.zeros((size, size))
         self.rhs = np.zeros(size)
         self.sinks = []
+        self.barrel_film_correction = None
 
     def copy(self):
         heat = copy(self)
@@ -181,21 +232,21 @@ class Convection:
     def __init__(self, loop):
         self.loop = loop
 
-    def coefficient(self, state, flow, cells, temperature, *, shape="circular"):
+    def coefficient(self, state, flow, cells, temperature, *, shape="circular", plate_nu=8.235):
         """McEligot 난류, 층류, Churchill–Chu 자연대류를 합성한다."""
         t, rho, mu, k, cp = (state[key][cells] for key in ("T_bulk", "rho", "mu", "k", "cp"))
         d, area = self.loop.diameter[cells], self.loop.area[cells]
-        return convection(flow[cells], d, area, temperature, t, rho, mu, k, cp, shape)
+        return convection(flow[cells], d, area, temperature, t, rho, mu, k, cp, shape, plate_nu)
 
 
-def convection(flow, d, area, wall_t, t, rho, mu, k, cp, shape="circular"):
+def convection(flow, d, area, wall_t, t, rho, mu, k, cp, shape="circular", plate_nu=8.235):
     re = np.hypot(reynolds(flow, d, area, mu), 100.)
     pr = mu * cp / k
     ratio = wall_t / t
     wall = (ratio + 1 + np.hypot(ratio - 1, 0.01)) / 2
     nu_turb = 0.021 * re**0.8 * pr**0.4 / np.sqrt(wall)
     transition = (1 + np.tanh((re - 3150) / 350)) / 2
-    nu_lam = 8.235 if shape == "parallel_plates" else 48 / 11
+    nu_lam = plate_nu if shape == "parallel_plates" else 48 / 11
     forced = (1 - transition) * nu_lam + transition * nu_turb
     ra = GRAVITY * np.hypot(wall_t - t, 0.1) * d**3 * rho**2 * pr / (t * mu**2)
     natural = (0.825 + 0.387 * ra**(1 / 6) / (1 + (0.492 / pr)**(9 / 16))**(8 / 27))**2
@@ -216,7 +267,7 @@ class RCCSAirLoop:
         self.panel_area = number(card, "panel_A", strict=True)
         self.pressure = number(card, "ambient_Pa", default=101325, strict=True)
 
-    def solve(self, panel):
+    def solve(self, panel, previous_flow=None):
         ambient, p, air = self.ambient, self.pressure, self.air
         if abs(panel - ambient) < 1e-10:
             return 0.0, 0.0, 0.0
@@ -236,12 +287,21 @@ class RCCSAirLoop:
             draft = GRAVITY * self.height * abs(rho_ambient - rho_out)
             drop = friction_dp(flow, rho_mean, mu, self.length, self.diameter, self.area)
             drop += self.loss * flow**2 / (2 * rho_mean * self.area**2)
-            return draft - drop, capacity * fraction, capacity
+            return draft, drop, capacity * fraction, capacity
 
         max_draft = GRAVITY * self.height * abs(rho_ambient - p / (air.r * panel))
         upper = self.area * sqrt(2 * max(rho_ambient, p / (air.r * panel)) * max_draft / self.loss)
-        flow = brentq(lambda m: evaluate(m)[0], 0.0, upper, xtol=1e-9)
-        _, ua, capacity = evaluate(flow)
+        if previous_flow is None:
+            # Rated-state calibration only.
+            def balance(flow):
+                draft, drop, _, _ = evaluate(flow)
+                return draft - drop
+            flow = brentq(balance, 0.0, upper, xtol=1e-9)
+        else:
+            reference = abs(previous_flow) or upper
+            draft, drop, _, _ = evaluate(reference)
+            flow = reference * sqrt(draft / drop)
+        _, _, ua, capacity = evaluate(flow)
         return ua, float(np.copysign(flow, panel - ambient)), capacity
 
 
@@ -312,16 +372,89 @@ class CoreGrid:
             if outer <= inner:
                 raise ValueError("Reflector-to-barrel gap leaves no permanent reflector")
             self.ring_bounds["permanent_reflector"] = (inner, outer)
+        # Resolve storage across the solid permanent reflector; keep its existing
+        # gas-facing surface and barrel clearance on the outermost shell.
+        count = number(case, "permanent_radial_nodes", default=1, minimum=1)
+        if int(count) != count:
+            raise ValueError("Permanent reflector radial node count must be integral")
+        self.permanent_shells = [f"permanent_reflector_{i + 1}" for i in range(int(count) - 1)]
+        self.permanent_shells.append("permanent_reflector")
+        if count > 1:
+            if not case.get("shared_barrel_faces"):
+                raise ValueError("Refined permanent reflector requires resolved barrel faces")
+            self.rings = self.rings.copy()
+            edges = np.linspace(*self.ring_bounds["permanent_reflector"], int(count) + 1)
+            for name, lo, hi in zip(self.permanent_shells, edges[:-1], edges[1:], strict=True):
+                self.rings[name] = dict(self.rings["permanent_reflector"], ri=lo, ro=hi)
+                if name != "permanent_reflector":
+                    self.rings[name]["share"] = 0.
+                self.ring_bounds[name] = (lo, hi)
         self.slices = {}
+        self.surface_gaps = {}
+        self.central_gap_walls = {}
+        self.central_openings = {}
+        if case.get("split_central_reflector"):
+            self._split_central_reflector(geometry)
+        if "outer_reflector_2" in self.rings:
+            self.surface_gaps["outer_interface"] = ("outer_reflector", "outer_reflector_2")
+        if case.get("shared_barrel_faces"):
+            if not self.open_bypass_gaps:
+                raise ValueError("Shared barrel surfaces require an explicit helium path")
+            self.surface_gaps["barrel_gap"] = ("permanent_reflector", "core_barrel")
+        self.ring_areas = {}
         self.names, self.materials, self.mass = [], [], []
         for col in self.columns:
             self.add((col.label, "fuel"), col.V_fuel, ["fuel_compact"] * len(col.V_fuel))
             self.add((col.label, "block"), col.V_block, col.material)
         for name, ring in self.rings.items():
             lo, hi = self.ring_bounds[name]
-            self.add((name,), pi * (hi**2 - lo**2) * self.dz, [ring["material"]] * self.n)
+            area = pi * (hi**2 - lo**2)
+            if name in self.central_openings:
+                area -= self.central_openings[name]
+            elif ((case.get("resolved_bypass_geometry") and name in ("inner_reflector", "outer_reflector", "outer_reflector_2"))
+                    or ("outer_reflector_2" in self.rings and name in ("outer_reflector", "outer_reflector_2"))):
+                area -= sum(geometry.cells[path]["area"] for path, card in geometry.bypass_paths.items()
+                            if card["wall"] == name)
+                if np.any(area <= 0):
+                    raise ValueError(f"{name}: bypass openings exceed the solid cross section")
+            self.ring_areas[name] = area
+            self.add((name,), area * self.dz, [ring["material"]] * self.n)
+        for a, b in self.surface_gaps.values():
+            for name, face in ((a, "face_out"), (b, "face_in")):
+                self.add((name, face), np.zeros(self.n), [self.rings[name]["material"]] * self.n)
         r1, r2 = self.fuel["hole"], self.fuel["r_large"]
         self.shape_factor = 2 * pi / acosh((self.fuel["pitch"]**2 - r1**2 - r2**2) / (2 * r1 * r2))
+
+    def _split_central_reflector(self, geometry):
+        # 1+6 central columns and 12 peripheral columns. Represent the two
+        # halves of the latter by equal gross areas before removing their bores.
+        names = ("central_ring_1", "central_ring_2_solid", "inner_reflector")
+        radius = self.ring_bounds["inner_reflector"][1]
+        interface = radius * sqrt(7 / 19)
+        left, right = interface - self.gap / 2, interface + self.gap / 2
+        middle = sqrt((right**2 + radius**2) / 2)
+        self.rings = self.rings.copy()
+        for name, lo, hi in zip(names, (0., right, middle), (left, middle, radius)):
+            self.rings[name] = dict(self.rings["inner_reflector"], ri=lo, ro=hi)
+            self.ring_bounds[name] = (lo, hi)
+        self.surface_gaps["central_interface"] = names[:2]
+        channel = geometry.channels["bypass"]
+        gap = geometry.cells[channel + ".inner_gap"]
+        perimeter = 4 * gap["area"] / gap["diameter"]
+        free_perimeter = perimeter - 2 * pi * (left + right)
+        free_area = gap["area"] - pi * (right**2 - left**2)
+        if np.any(free_area <= 0) or np.any(free_perimeter <= 0):
+            raise ValueError("Central interface exceeds the block-gap inventory")
+        # The same hydraulic path wets the resolved interface and the remaining
+        # inter-block gaps, distributed in proportion to represented columns.
+        for name, weight in zip(names, (7/19, 6/19, 6/19)):
+            self.central_openings[name] = free_area * weight
+            self.central_gap_walls[name,] = free_perimeter / perimeter * weight
+        self.central_gap_walls[names[0], "face_out"] = 2 * pi * left / perimeter
+        self.central_gap_walls[names[1], "face_in"] = 2 * pi * right / perimeter
+        for path, card in geometry.bypass_paths.items():
+            if card["wall"] == "inner_reflector" and path != channel + ".inner_gap":
+                self.central_openings[names[2]] += geometry.cells[path]["area"]
 
     def add(self, group, volume, material):
         start, count = len(self.names), len(volume)
@@ -366,14 +499,15 @@ class CoreGrid:
         gap_h = gas.conductivity(pressure, temperature) / self.gap + 4 * STEFAN_BOLTZMANN * emissivity * temperature**3
         return (self.pitch + self.gap) / (self.pitch / block_k + 1 / gap_h)
 
-    def add_conduction(self, heat, cells, t, gas, p, column_pressure=None):
+    def add_conduction(self, heat, cells, t, gas, p, column_pressure=None, *, include_fuel=True):
         blocks, block_k = {}, {}
         for col in self.columns:
             fs = cells[self.slices[(col.label, "fuel")]]
             bs = cells[self.slices[(col.label, "block")]]
             tb, tf = t[bs], t[fs]
             fuel_p = p if column_pressure is None else column_pressure[col.label][col.fuel]
-            heat.link(fs, bs[col.fuel], self.fuel_block_conductance(col, tf, tb[col.fuel], gas, fuel_p))
+            if include_fuel:
+                heat.link(fs, bs[col.fuel], self.fuel_block_conductance(col, tf, tb[col.fuel], gas, fuel_p))
             k = np.array([self.props.conductivity(m, x) for m, x in zip(col.material, tb)])
             axial_k_area = k * col.A_axial
             if self.effective_block_conduction:
@@ -422,36 +556,62 @@ class CoreGrid:
 
         radial_cells, radial_k = {**ring, **blocks}, {**k_radial_ring, **block_k}
         sequence = ["inner_reflector", *bounds, "outer_reflector"]
+        if self.central_gap_walls:
+            sequence.insert(0, "central_ring_2_solid")
         for a, b in zip(sequence, sequence[1:]):
             radius = radial_bounds[a][1]
             resistance = shell(mid[a], radius, radial_k[a]) + shell(mid[b], radius, radial_k[b])
             heat.link(radial_cells[a], radial_cells[b], 1 / resistance)
-        a, b = "outer_reflector", "permanent_reflector"
-        radius = self.ring_bounds[a][1]
-        heat.link(ring[a], ring[b], 1 / (shell(mid[a], radius, k_radial_ring[a]) + shell(mid[b], radius, k_ring[b])))
-        a, b = "permanent_reflector", "core_barrel"
-        ri, ro = self.ring_bounds[a][1], self.ring_bounds[b][0]
-        tm = (t[ring[a]] + t[ring[b]]) / 2
-        eps = effective_emissivity(EMISSIVITY, EMISSIVITY, ri / ro)
-        h = 4 * STEFAN_BOLTZMANN * eps * tm**3
-        if not self.open_bypass_gaps:
-            h += gas.conductivity(radial_p, tm) / (ro - ri)
-        resistance = shell(mid[a], ri, k_ring[a]) + 1 / (2 * pi * ri * self.dz * h) + shell(mid[b], ro, k_ring[b])
-        heat.link(ring[a], ring[b], 1 / resistance)
+        a = "outer_reflector_2" if "outer_reflector_2" in ring else "outer_reflector"
+        for b in self.permanent_shells:
+            radius = self.ring_bounds[a][1]
+            heat.link(ring[a], ring[b], 1 / (shell(mid[a], radius, k_radial_ring[a]) + shell(mid[b], radius, k_ring[b])))
+            a = b
+        for a, b in self.surface_gaps.values():
+            ri, ro = self.ring_bounds[a][1], self.ring_bounds[b][0]
+            sa, sb = cells[self.slices[a, "face_out"]], cells[self.slices[b, "face_in"]]
+            heat.link(ring[a], sa, 1 / shell(mid[a], ri, k_ring[a]))
+            heat.link(ring[b], sb, 1 / shell(mid[b], ro, k_ring[b]))
+            eps = effective_emissivity(EMISSIVITY, EMISSIVITY, ri / ro)
+            h = STEFAN_BOLTZMANN * eps * (t[sa] + t[sb]) * (t[sa]**2 + t[sb]**2)
+            heat.link(sa, sb, 2 * pi * ri * self.dz * h)
+        if "barrel_gap" not in self.surface_gaps:
+            a, b = "permanent_reflector", "core_barrel"
+            ri, ro = self.ring_bounds[a][1], self.ring_bounds[b][0]
+            tm = (t[ring[a]] + t[ring[b]]) / 2
+            eps = effective_emissivity(EMISSIVITY, EMISSIVITY, ri / ro)
+            h = 4 * STEFAN_BOLTZMANN * eps * tm**3
+            if not self.open_bypass_gaps:
+                h += gas.conductivity(radial_p, tm) / (ro - ri)
+            resistance = shell(mid[a], ri, k_ring[a]) + 1 / (2 * pi * ri * self.dz * h) + shell(mid[b], ro, k_ring[b])
+            heat.link(ring[a], ring[b], 1 / resistance)
         for name, (lo, hi) in self.ring_bounds.items():
-            half = self.dz / (2 * k_ring[name] * pi * (hi**2 - lo**2))
+            half = self.dz / (2 * k_ring[name] * self.ring_areas[name])
             heat.link(ring[name][:-1], ring[name][1:], 1 / (half[:-1] + half[1:]))
+
+
+@dataclass(frozen=True)
+class FuelStep:
+    temperature: np.ndarray
+    to_block: np.ndarray
+    conductance: np.ndarray
+    generation: np.ndarray
 
 
 class Core:
     def __init__(self, deck, geometry, loop, properties, case, add_solid):
         self.geometry, self.loop, self.props = geometry, loop, properties
         self.convection = Convection(loop)
+        self.local_barrel_film = case.get("local_barrel_film", False)
+        self.barrel_gap_faces = case.get("barrel_gap_faces", False)
+        self.asymmetric_barrel_film = case.get("asymmetric_barrel_film", False)
         neighbors = number(case, "hot_neighbors", default=6)
         if int(neighbors) != neighbors or neighbors > 6:
             raise ValueError("hot_neighbors must be an integer from zero to six")
         self.model = solid = CoreGrid(deck, geometry, properties, int(neighbors), case)
         self.cells = add_solid(solid.names, solid.mass, solid.materials)
+        self.fuel_cells = np.concatenate([self.cells[solid.slices[c.label, "fuel"]] for c in solid.columns])
+        self.fuel_receivers = np.concatenate([self.cells[solid.slices[c.label, "block"]][c.fuel] for c in solid.columns])
         self.axial = np.asarray(deck.one("core")["axial"], dtype=float)
         if "axial_peak_mean" in case:
             peak = number(case, "axial_peak_mean", minimum=1.)
@@ -487,13 +647,22 @@ class Core:
         if geometry.bypass_paths:
             targets = {
                 "fuel": fuel_shares,
+                "average_gap": {("average", "block"): 1.0},
+                "hot_interface": {("hot", "block"): 0.5, ("average", "block"): 0.5},
                 "inner_reflector": {("inner_reflector",): 1.0},
                 "outer_reflector": {("outer_reflector",): 1.0},
                 "barrel_gap": {("permanent_reflector",): 0.5, ("core_barrel",): 0.5},
             }
             self.bypass_targets = {}
+            if "outer_reflector_2" in solid.rings:
+                targets["outer_reflector_2"] = {("outer_reflector_2",): 1.0}
+            for wall, (a, b) in solid.surface_gaps.items():
+                ri, ro = solid.ring_bounds[a][1], solid.ring_bounds[b][0]
+                targets[wall] = {(a, "face_out"): ri / (ri + ro), (b, "face_in"): ro / (ri + ro)}
             for path, card in geometry.bypass_paths.items():
                 walls = targets[card["wall"]]
+                if solid.central_gap_walls and path == bypass + ".inner_gap":
+                    walls = solid.central_gap_walls
                 if "fuel_ring" in card:
                     target = (card["fuel_ring"], "block")
                     if card["wall"] != "fuel" or target not in fuel_shares:
@@ -544,22 +713,50 @@ class Core:
             if self.rccs_air is None:
                 self.panel_ua = number(rccs, "ambient_W_K", strict=True)
         self.radiative_area = 2 * pi * self.ro * self.vessel_dz
-        self.rccs_eps = effective_emissivity(EMISSIVITY, rccs["emissivity"], self.ro / rccs["radius"])
+        self.panel_emissivity = rccs["emissivity"]
+        self.rccs_eps = effective_emissivity(EMISSIVITY, self.panel_emissivity, self.ro / rccs["radius"])
         # Stagnant cavity air across the RPV-RCCS gap, per metre of side wall.
         self.cavity_per_length = 2 * pi * CAVITY_AIR_K / log(rccs["radius"] / self.ro)
         self.cavity_conduction = self.cavity_per_length * self.vessel_dz
+        self.he_enclosure = case.get("he_enclosure_convection", False)
+        self.cavity_air = Air() if case.get("cavity_enclosure_convection", False) else None
+        self.cavity_radius = rccs["radius"]
+        self.cavity_pressure = rccs.get("ambient_Pa", 101325.)
 
-    def add_heat(self, heat, old, power, state, flow, gas, pressure):
+    def cavity_gas_conductance(self, vessel_T, panel_T, length, default):
+        if self.cavity_air is None:
+            return default
+        k = enclosure_gas_k(self.cavity_air, self.cavity_pressure, vessel_T, panel_T, self.cavity_radius - self.ro)
+        return 2 * pi * length * k / log(self.cavity_radius / self.ro)
+
+    def step_fuel(self, dt, power, old, capacity, gas, pressure):
+        """Advance each compact against the previous graphite-block temperature."""
+        temperature, block_heat, conductance, generation = [], [], [], []
+        for col in self.model.columns:
+            fuel = self.cells[self.model.slices[col.label, "fuel"]]
+            block = self.cells[self.model.slices[col.label, "block"]][col.fuel]
+            ua = self.model.fuel_block_conductance(col, old[fuel], old[block], gas, pressure)
+            source = power * self.channel_power[col.label] * self.axial[col.fuel]
+            new = old[fuel] + (source - ua * (old[fuel] - old[block])) / (capacity[fuel] / dt + ua)
+            conductance.append(ua)
+            generation.append(source)
+            temperature.append(new)
+            block_heat.append(ua * (new - old[block]))
+        return FuelStep(np.concatenate(temperature), np.concatenate(block_heat),
+                        np.concatenate(conductance), np.concatenate(generation))
+
+    def add_heat(self, heat, old, power, state, flow, gas, pressure, *, block_heat=None, air_flow=None):
         solid = self.model
         column_pressure = ({col.label: pressure[self.loop.cells[self.geometry.channels[col.label]]]
                             for col in solid.columns} if np.ndim(pressure) else None)
-        solid.add_conduction(heat, self.cells, old, gas, pressure, column_pressure)
+        solid.add_conduction(heat, self.cells, old, gas, pressure, column_pressure, include_fuel=block_heat is None)
         diagnostics = {}
         for column in solid.columns:
             label = column.label
             fuel = self.cells[solid.slices[(label, "fuel")]]
             block = self.cells[solid.slices[(label, "block")]]
-            heat.rhs[fuel] += power * self.channel_power[label] * self.axial[column.fuel]
+            if block_heat is None:
+                heat.rhs[fuel] += power * self.channel_power[label] * self.axial[column.fuel]
             cells = self.loop.cells[self.geometry.channels[label]]
             area = 4 * self.loop.area[cells] * self.loop.length[cells] / self.loop.diameter[cells]
             block_T, fluid_T = old[block], old[cells]
@@ -574,10 +771,14 @@ class Core:
             fluid = self.loop.cells[path]
             area = 4 * self.loop.area[fluid] * self.loop.length[fluid] / self.loop.diameter[fluid]
             shape = self.geometry.cells[path]["shape"]
+            paired = (self.asymmetric_barrel_film and path in self.geometry.bypass_paths
+                      and self.geometry.bypass_paths[path]["wall"] == "barrel_gap")
+            film = {}
             for target, fraction in targets.items():
                 cells = self.cells[solid.slices[target]]
                 ua = self.convection.coefficient(state, flow, fluid, old[cells], shape=shape) * fraction * area
-                if path in self.geometry.bypass_paths and self.geometry.bypass_paths[path]["wall"] == "barrel_gap":
+                if (len(target) == 1 and path in self.geometry.bypass_paths
+                        and self.geometry.bypass_paths[path]["wall"] == "barrel_gap"):
                     name, = target
                     lo, hi = solid.ring_bounds[name]
                     face = hi if name == "permanent_reflector" else lo
@@ -585,10 +786,28 @@ class Core:
                     resistance = abs(log(face / ((lo + hi) / 2))) / (2 * pi * solid.dz * wall_k)
                     ua = 1 / (1 / ua + resistance)
                 heat.link(cells, fluid, ua)
-        diagnostics.update(self._vessel_heat(heat, old, state, flow, gas, pressure))
+                if paired:
+                    if len(target) != 2 or shape != "parallel_plates":
+                        raise ValueError("The paired barrel film requires two resolved parallel-plate faces")
+                    difference_ua = self.convection.coefficient(
+                        state, flow, fluid, old[cells], shape=shape, plate_nu=4.) * fraction * area
+                    film[target] = (cells, ua, difference_ua)
+            if paired:
+                ref, hr, dr = film["permanent_reflector", "face_out"]
+                barrel, hb, db = film["core_barrel", "face_in"]
+                # Nu_i = 140/(26 - 9*q_j/q_i) for fully developed laminar
+                # parallel plates (IJHMT, PII S0017931004002893). Common and
+                # differential wall heating give Nu = 140/17 and 4. The
+                # paired-film correction carries no net heat into the gas.
+                correction = 1 / (1 / hr + 1 / hb) - 1 / (1 / dr + 1 / db)
+                heat.link(ref, barrel, -correction)
+                heat.barrel_film_correction = (ref, barrel, correction)
+        if block_heat is not None:
+            heat.rhs[self.fuel_receivers] += block_heat
+        diagnostics.update(self._vessel_heat(heat, old, state, flow, gas, pressure, air_flow))
         return diagnostics
 
-    def _vessel_heat(self, heat, old, state, flow, gas, pressure):
+    def _vessel_heat(self, heat, old, state, flow, gas, pressure, air_flow=None):
         riser, grid = self.riser, self.vessel_grid
         vessel = grid[:, 0]
         barrel, overlap = self.barrel, self.vessel_overlap
@@ -597,14 +816,18 @@ class Core:
         barrel_k = self.props.conductivity("alloy_800H", old[barrel])
         ri, ro = self.model.ring_bounds["core_barrel"]
         barrel_wall = 2 * pi * self.model.dz * barrel_k / log(ro / ((ri + ro) / 2))
-        barrel_convection = h[j] * self.barrel_area[i]
+        # Each overlapping barrel segment has its own wall-to-bulk temperature
+        # difference, including when the riser flow has coasted to zero.
+        barrel_h = (self.convection.coefficient(state, flow, riser[j], old[barrel[i]])
+                    if self.local_barrel_film else h[j])
+        barrel_convection = barrel_h * self.barrel_area[i]
         ua = overlap[i, j] * self.duct_fraction / (1 / barrel_convection + 1 / barrel_wall[i])
         heat.link(barrel[i], riser[j], ua)
 
         riser_path = h * (2 * pi * self.gap_radius * self.vessel_dz)
         riser_pressure = pressure[riser] if np.ndim(pressure) else pressure
         gap_path = gap_conductance(gas, self.gap_radius, self.gap_b[1], self.vessel_dz,
-                                   old[riser], old[vessel], riser_pressure)
+                                   old[riser], old[vessel], riser_pressure, enclosure=self.he_enclosure)
         wall_k = self.props.conductivity("pressure_vessel")
         shell = 2 * pi * wall_k * self.vessel_dz
         radial = grid.shape[1] > 1
@@ -612,10 +835,19 @@ class Core:
         heat.link(riser, vessel, 1 / ((1 / riser_path + 1 / gap_path) / self.duct_fraction + inner_resistance))
         if self.duct_fraction < 1:
             gap_pressure = riser_pressure[j] if np.ndim(riser_pressure) else riser_pressure
-            direct = gap_conductance(gas, *self.gap_b, self.model.dz[i], old[barrel[i]], old[vessel[j]], gap_pressure)
-            ua = overlap[i, j] * (1 - self.duct_fraction) / (1 / direct + 1 / barrel_wall[i])
-            if radial:
-                ua = 1 / (1 / ua + inner_resistance[j])
+            if self.barrel_gap_faces:
+                area = overlap[i, j] * (1 - self.duct_fraction) * self.barrel_area[i]
+                rb = self.barrel_area[i] / barrel_wall[i]
+                rv = ro * log(self.vessel_radial_centers[0] / self.ri) / wall_k
+                _, _, _, coefficient = barrel_gap_surfaces(
+                    gas, gap_pressure, *self.gap_b, old[barrel[i]], old[vessel[j]], rb, rv, self.he_enclosure)
+                ua = area * coefficient
+            else:
+                direct = gap_conductance(gas, *self.gap_b, self.model.dz[i], old[barrel[i]], old[vessel[j]], gap_pressure,
+                                         enclosure=self.he_enclosure)
+                ua = overlap[i, j] * (1 - self.duct_fraction) / (1 / direct + 1 / barrel_wall[i])
+                if radial:
+                    ua = 1 / (1 / ua + inner_resistance[j])
             heat.link(barrel[i], vessel[j], ua)
         axial = 2 * wall_k * self.vessel_area / (self.vessel_dz[:-1] + self.vessel_dz[1:])[:, None]
         heat.link(grid[:-1], grid[1:], axial)
@@ -625,7 +857,7 @@ class Core:
         vessel = grid[:, -1]
         t, sink = old[vessel], self.fixed_sink if self.fixed else old[self.panel]
         ua = STEFAN_BOLTZMANN * self.rccs_eps * self.radiative_area * (t + sink) * (t*t + sink*sink)
-        ua += self.cavity_conduction
+        ua += self.cavity_gas_conductance(t, sink, self.vessel_dz, self.cavity_conduction)
         if radial:
             ua = 1 / (1 / ua + log(self.ro / self.vessel_radial_centers[-1]) / shell)
         flow = capacity = 0.0
@@ -634,7 +866,7 @@ class Core:
         else:
             heat.link(vessel, np.full(len(vessel), self.panel), ua)
             if self.rccs_air:
-                ua_air, flow, capacity = self.rccs_air.solve(sink)
+                ua_air, flow, capacity = self.rccs_air.solve(sink, air_flow)
             else:
                 ua_air = self.panel_ua
             heat.sink(self.panel, ua_air, self.ambient, "rccs")
@@ -811,7 +1043,8 @@ class PlenumShield:
         heat.link(self.cells[:-1], self.cells[1:], 1 / (ro[:-1] + ri[1:]))
         steel = wall.cells[:, 0]
         p = pressure[wall.inner] if np.ndim(pressure) else pressure
-        gap = gap_conductance(gas, self.faces[-1], wall.radial_faces[0], self.length, t[-1], old[steel], p)
+        gap = gap_conductance(gas, self.faces[-1], wall.radial_faces[0], self.length, t[-1], old[steel], p,
+                              enclosure=wall.core.he_enclosure)
         heat.link(self.cells[-1:], steel, 1 / (ro[-1] + 1 / gap + steel_resistance / self.fraction))
 
 
@@ -839,6 +1072,8 @@ class PlenumRadiation:
         for path, card in core.geometry.bypass_paths.items():
             if card["wall"] in openings:
                 openings[card["wall"]] += loop.area[loop.cells[path][0]]
+        for name, values in grid.central_openings.items():
+            openings[name] = values[0]
         floor = []
         for name, (ri, ro) in grid.ring_bounds.items():
             area = pi * (ro**2 - ri**2) - openings[name]
@@ -857,6 +1092,17 @@ class PlenumRadiation:
         # remove exposed area; their internal walls already belong to the channels.
         self.floor_length = (self.areas[:-2] / np.array([2 * pi * (row[3] + row[4]) for row in floor])
                              if floor_convection else None)
+        if floor_convection and len(grid.permanent_shells) > 1:
+            # Numerical shell interfaces add no exposed perimeter to the top plate.
+            lo = grid.ring_bounds[grid.permanent_shells[0]][0]
+            hi = grid.ring_bounds[grid.permanent_shells[-1]][1]
+            shell_rows = [i for i, row in enumerate(floor) if row[0] in grid.permanent_shells]
+            self.floor_length[shell_rows] = self.areas[shell_rows].sum() / (2 * pi * (lo + hi))
+        if floor_convection and grid.central_gap_walls:
+            # The boundary between the solid and bored halves is internal.
+            rows = [self.labels.index(n) for n in ("central_ring_2_solid", "inner_reflector")]
+            perimeter = 2 * pi * (grid.ring_bounds["central_ring_2_solid"][0] + grid.ring_bounds["inner_reflector"][1])
+            self.floor_length[rows] = self.areas[rows].sum() / perimeter
         self.solid_factors = np.r_[2 * self.areas[:-2] / grid.dz[0], 1 / roof.half_in[0], 1 / shield.half_in[0]]
         self.films = np.array([roof.area_in, shield.film_area])
         n = len(self.areas)
@@ -906,38 +1152,44 @@ class PlenumRadiation:
         diagonal = paths.sum(axis=1)
         rhs = paths @ bulk
         surface = rhs / diagonal
-        for _ in range(32):
-            if floor_length is not None:
-                delta = surface[:-2] - bulk[-1]
-                film = (surface[:-2] + bulk[-1]) / 2
-                fluid = gas.state(pressure, film)
-                ra = (GRAVITY * abs(delta) * floor_length**3 / film
-                      * fluid["rho"]**2 * fluid["cp"] / (fluid["k"] * fluid["mu"]))
-                # Horizontal-plate natural convection (ASHRAE Fundamentals,
-                # Table 9). Join the hot-face branches at their intersection.
-                nu_hot = np.maximum(0.54 * ra**0.25, 0.15 * np.cbrt(ra))
-                nu = np.maximum(1., np.where(delta >= 0, nu_hot, 0.27 * ra**0.25))
-                paths[:-2, -1] = self.areas[:-2] * fluid["k"] * nu / floor_length
-                diagonal = paths.sum(axis=1)
-                rhs = paths @ bulk
-            radiation = self.grey @ (STEFAN_BOLTZMANN * surface**4)
-            residual = diagonal * surface - rhs + radiation
-            if max(abs(residual)) < 1e-6:
-                break
-            jacobian = np.diag(diagonal) + self.grey * (4 * STEFAN_BOLTZMANN * surface**3)
-            surface -= np.linalg.solve(jacobian, residual)
-        else:
-            raise FloatingPointError("Upper plenum surface radiation balance did not converge")
+        if floor_length is not None:
+            delta = surface[:-2] - bulk[-1]
+            film = (surface[:-2] + bulk[-1]) / 2
+            fluid = gas.state(pressure, film)
+            ra = (GRAVITY * abs(delta) * floor_length**3 / film
+                  * fluid["rho"]**2 * fluid["cp"] / (fluid["k"] * fluid["mu"]))
+            # Horizontal-plate natural convection (ASHRAE Fundamentals,
+            # Table 9). Join the hot-face branches at their intersection.
+            nu_hot = np.maximum(0.54 * ra**0.25, 0.15 * np.cbrt(ra))
+            nu = np.maximum(1., np.where(delta >= 0, nu_hot, 0.27 * ra**0.25))
+            paths[:-2, -1] = self.areas[:-2] * fluid["k"] * nu / floor_length
+            diagonal = paths.sum(axis=1)
         ti, tj = surface[:, None], surface[None, :]
         conductance = -self.grey * STEFAN_BOLTZMANN * (ti + tj) * (ti**2 + tj**2)
         np.fill_diagonal(conductance, 0.)
         system = np.diag(diagonal + conductance.sum(axis=1)) - conductance
-        exchange = paths.T @ np.linalg.solve(system, paths)
+        self.surface_response = np.linalg.solve(system, paths)
+        self.radiation_operator = np.diag(conductance.sum(axis=1)) - conductance
+        self.floor_film = paths[:-2, -1]
+        surface = self.surface_response @ bulk
+        radiation = self.radiation_operator @ surface
+        exchange = paths.T @ self.surface_response
         self.previous = key
         if floor_length is not None:
-            self.floor_convection_W = paths[:-2, -1] * (surface[:-2] - bulk[-1])
+            self.floor_convection_W = self.floor_film * (surface[:-2] - bulk[-1])
         self.result = exchange[self.pairs], radiation, surface
         return self.result
+
+    def rates(self, temperature):
+        bulk = temperature[self.cells]
+        surface = self.surface_response @ bulk
+        radiation = self.radiation_operator @ surface
+        rates = dict(plenum_floor_radiation_W=float(sum(radiation[:-2])),
+                     plenum_roof_radiation_in_W=float(-radiation[-2]), plenum_side_radiation_in_W=float(-radiation[-1]),
+                     plenum_roof_hot_face_K=float(surface[-2]), plenum_side_hot_face_K=float(surface[-1]))
+        if self.floor_length is not None:
+            rates["plenum_floor_convection_to_gas_W"] = float(self.floor_film @ (surface[:-2] - bulk[-1]))
+        return rates
 
     def add_heat(self, heat, old, state, flow, gas=None):
         ua, _, _ = self.evaluate(old, state, flow, gas)
@@ -974,8 +1226,9 @@ class Structure:
             volume = self.axial_area * length
         else:
             self.area_in = self.area_out = card["A"] / n
-            self.half_in = self.half_out = np.asarray(width) / (2 * self.area_in)
-            volume = self.area_in * np.asarray(width)
+            self.thickness = np.asarray(width)
+            self.half_in = self.half_out = self.thickness / (2 * self.area_in)
+            volume = self.area_in * self.thickness
         mass = volume * [core.props.density(m) for m in self.material]
         k = len(width)
         names = [f"{name}.{i + 1}.{j + 1}" for i in range(n) for j in range(k)]
@@ -984,10 +1237,19 @@ class Structure:
         self.h_outer = card.get("h_outer")
         self.radiates = card.get("radiation") == "rccs"
         self.emissivity = card.get("emissivity", 0.0)
+        if "panel_view_factor" in card:
+            # Equal-area diffuse grey surfaces in the lumped head/cavity model.
+            view = card["panel_view_factor"]
+            if not (self.radiates and 0 < view <= 1 and 0 < self.emissivity <= 1
+                    and 0 < core.panel_emissivity <= 1 and card["shape"] == "slab"):
+                raise ValueError(f"{name}: invalid head-to-panel radiation inputs")
+            self.emissivity = 1 / (1 / self.emissivity - 1 + 1 / view + 1 / core.panel_emissivity - 1)
         # A section of the RPV side wall beyond the riser span faces the RCCS
         # like HS-07: same outer radius, effective emissivity and cavity air.
         self.rpv = bool(card.get("rpv", False))
         self.cavity = 0.0
+        self.vessel_elevations = None
+        self.vessel_joint = None
         if self.rpv:
             if (card["shape"] != "cylinder" or not self.radiates or self.outer is not None
                     or "emissivity" in card or not np.isclose(faces[-1], core.ro)):
@@ -996,8 +1258,42 @@ class Structure:
             self.emissivity = core.rccs_eps
             self.cavity = core.cavity_per_length * self.axial_length
 
+    def locate_vessel_joint(self, loop, enabled):
+        """Locate the shared steel face, including nonmatching radial subdivisions."""
+        core = self.core
+        direction = np.sign(core.vessel_faces[-1] - core.vessel_faces[0])
+        for _, upstream, downstream, _, _ in loop.active_connections:
+            if downstream == core.riser_node and upstream in loop.cells and self.inner[0] == loop.cells[upstream][0]:
+                end, base, outward = 0, core.vessel_faces[0], -direction
+                break
+            if upstream == core.riser_node and downstream in loop.cells and self.inner[0] == loop.cells[downstream][0]:
+                end, base, outward = -1, core.vessel_faces[-1], direction
+                break
+        else:
+            return
+        faces = np.sort(base + outward * self.axial_length * np.arange(len(self.inner) + 1))
+        if loop.z[self.inner[-1]] < loop.z[self.inner[0]]:
+            faces = faces[::-1]
+        self.vessel_elevations = faces
+        if enabled:
+            main_radii = core.vessel_radial_faces
+            lo = np.maximum(main_radii[:-1, None], self.radial_faces[:-1])
+            hi = np.minimum(main_radii[1:, None], self.radial_faces[1:])
+            main_layer, extension_layer = np.nonzero(hi > lo)
+            overlap = (main_layer, extension_layer)
+            area = pi * (hi[overlap]**2 - lo[overlap]**2)
+            near = 0 if faces[0] == base else -1
+            # Both half-cell lengths are in series across the common annulus.
+            steel_k = core.props.conductivity("pressure_vessel")
+            extension_k = np.array([core.props.conductivity(self.material[k]) for k in extension_layer])
+            resistance_area = core.vessel_dz[end] / (2 * steel_k) + self.axial_length / (2 * extension_k)
+            self.vessel_joint = (core.vessel_grid[end, main_layer], self.cells[near, extension_layer],
+                                 area / resistance_area)
+
     def add_heat(self, heat, old, state, flow, gas=None, pressure=None):
         cells, core = self.cells, self.core
+        if self.vessel_joint is not None:
+            heat.link(*self.vessel_joint)
         t = old[cells]
         conductivity = np.column_stack([core.props.conductivity(mat, t[:, j])
                                         for j, mat in enumerate(self.material)])
@@ -1031,7 +1327,8 @@ class Structure:
         elif self.radiates:
             sink = core.fixed_sink if core.fixed else old[core.panel]
             ts = t[:, -1]
-            ua = STEFAN_BOLTZMANN * self.emissivity * self.area_out * (ts + sink) * (ts**2 + sink**2) + self.cavity
+            cavity = core.cavity_gas_conductance(ts, sink, self.axial_length, self.cavity) if self.rpv else self.cavity
+            ua = STEFAN_BOLTZMANN * self.emissivity * self.area_out * (ts + sink) * (ts**2 + sink**2) + cavity
             ua = 1 / (ro[:, -1] + 1 / ua)
             if core.fixed:
                 heat.sink(cells[:, -1], ua, sink, "rccs")
@@ -1068,6 +1365,8 @@ def structures(deck, loop, core, case, add_solid):
         if protected_roof:
             layers = [deck.cards["layer"][key] for key in card["plenum_layers"].split(":")]
         wall = Structure(name, card, layers, loop, core, add_solid)
+        if wall.rpv:
+            wall.locate_vessel_joint(loop, case.get("rpv_axial_joints", False))
         if protected_roof:
             roof = wall
             j = wall.material.index("pressure_vessel") - 1
@@ -1086,18 +1385,6 @@ def structures(deck, loop, core, case, add_solid):
     yield from parts
 
 
-def heat_capacity_secant(old, trial, integral, cp):
-    """Average cp with a cancellation-free limit for small temperature changes."""
-    delta = trial - old
-    small = abs(delta) < 0.25
-    slope = np.empty_like(old)
-    midpoint = (old[small] + trial[small]) / 2
-    offset = delta[small] / np.sqrt(12)
-    slope[small] = (cp(midpoint - offset) + cp(midpoint + offset)) / 2
-    slope[~small] = (integral(trial[~small]) - integral(old[~small])) / delta[~small]
-    return slope
-
-
 class SolidStorage:
     """Sensible energy per material, integrated once from the source cp functions."""
 
@@ -1105,13 +1392,32 @@ class SolidStorage:
         self.mass = np.asarray(mass)
         self.constant_capacity = np.asarray(constant_capacity)
         self.groups = []
+        self.variable_storage = []
         materials = np.asarray(materials)
         grid = np.unique(np.r_[np.arange(0., 3001.), 298.15])
         for material in dict.fromkeys(x for x in materials if x):
             cells = np.flatnonzero(materials == material)
             cp = provider.cp(material, grid)
             curve = PchipInterpolator(grid, cp)
-            self.groups.append((cells, curve, curve.antiderivative()))
+            integral = curve.antiderivative()
+            self.groups.append((cells, curve, integral))
+            if np.ptp(cp):
+                massive = cells[self.mass[cells] > 0]
+                # Invert the same specific-energy table once, at setup.
+                fine = np.unique(np.r_[np.arange(0., 3000.01, .125), 298.15])
+                inverse = CubicHermiteSpline(integral(fine), fine, 1 / curve(fine))
+                self.variable_storage.append((massive, curve, integral, inverse))
+
+    def stored_temperature(self, old, linear):
+        """Convert the one-step heat increment C(old) ΔT to stored temperature."""
+        result = linear.copy()
+        for cells, cp, integral, inverse in self.variable_storage:
+            t = old[cells]
+            limited = np.minimum(t, 3000.)
+            energy = integral(limited) + cp(limited) * (linear[cells] - limited)
+            top = integral(3000.)
+            result[cells] = inverse(np.minimum(energy, top)) + np.maximum(0., energy - top) / cp(3000.)
+        return result
 
     def energy(self, temperature):
         energy = self.constant_capacity * temperature
@@ -1121,15 +1427,8 @@ class SolidStorage:
             energy[cells] += self.mass[cells] * (integral(limited) + (t - limited) * cp(3000.))
         return energy
 
-    def secant_capacity(self, old, trial):
+    def capacity(self, temperature):
         capacity = self.constant_capacity.copy()
-        for cells, cp, integral in self.groups:
-            def u(temperature):
-                limited = np.minimum(temperature, 3000.)
-                return integral(limited) + (temperature - limited) * cp(3000.)
-
-            def specific_cp(temperature):
-                return cp(np.minimum(temperature, 3000.))
-
-            capacity[cells] += self.mass[cells] * heat_capacity_secant(old[cells], trial[cells], u, specific_cp)
+        for cells, cp, _ in self.groups:
+            capacity[cells] += self.mass[cells] * cp(np.minimum(temperature[cells], 3000.))
         return capacity

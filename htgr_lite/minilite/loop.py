@@ -1,14 +1,11 @@
 """헬륨 유로 카드, 냉각재 물성, 루프 운동량과 엔탈피 수송."""
 
 from collections import deque
-from dataclasses import dataclass
 from math import pi, sqrt
 
 import numpy as np
 from scipy.interpolate import CubicHermiteSpline, PchipInterpolator
 from scipy.optimize import brentq
-from scipy.sparse import bmat, csc_matrix, diags
-from scipy.sparse.linalg import spsolve
 
 from .deck import node_id, number
 
@@ -117,6 +114,9 @@ class Air(Helium):
         t, h, cp, mu, k = AIR_TABLE.T
         self.h = CubicHermiteSpline(t, h, cp)
         self.h_prime = self.h.derivative()
+        fine = np.arange(t[0], t[-1] + .125, .125)
+        self.u_grid = self.h(fine) - self.r * fine
+        self.temperature_from_u = CubicHermiteSpline(self.u_grid, fine, 1 / (self.h_prime(fine) - self.r))
         self.mu = PchipInterpolator(t, mu)
         self.k = PchipInterpolator(t, k)
 
@@ -126,6 +126,13 @@ class Air(Helium):
     def enthalpy(self, p, T):
         tc = np.clip(T, *self.valid_T_K)
         return self.h(tc) + (T - tc) * self.h_prime(tc)
+
+    def stored_temperature(self, p, old, linear):
+        cv = self.cp(p, old) - self.r
+        energy = self.enthalpy(p, old) - self.r * old + cv * (linear - old)
+        bounded = np.clip(energy, self.u_grid[0], self.u_grid[-1])
+        t = self.temperature_from_u(bounded)
+        return t + (energy - bounded) / (self.cp(p, t) - self.r)
 
     def viscosity(self, p, T):
         return self.mu(np.clip(T, *self.valid_T_K))
@@ -137,8 +144,9 @@ class Air(Helium):
 class Geometry:
     """체적 카드와 배관 카드의 치수를 루프에서 사용하는 셀 배열로 펼친다."""
 
-    def __init__(self, deck, *, split_bypass=False):
+    def __init__(self, deck, *, split_bypass=False, resistance_split=False):
         self.path = deck.path
+        self.resistance_split = resistance_split
         core = deck.one("core")
         self.core_path = tuple(node_id(x) for x in core["open_nodes"])
         self.core_faces = np.asarray(core["z"], dtype=float)
@@ -156,6 +164,9 @@ class Geometry:
             self.junction_groups[card.get("route", "primary")].append(name)
         scs = deck.one("scs")
         self.scs_node = node_id(scs["node"])
+        self.scs_tube_data = dict(tubes=scs["tubes"], length_m=scs["tube_length"],
+                                  water_inlet_K=scs.get("water_K"), water_kg_s=scs.get("water_kg_s"))
+        self.panel_radius = deck.one("rccs")["radius"]
         self.scs_area = pi * scs["tubes"] * scs["tube_D"] * scs["tube_length"]
         for kind, name in deck.order:
             card = deck.cards[kind][name]
@@ -183,6 +194,12 @@ class Geometry:
         region = (self.cells[aggregate]["z"] <= block_boundary).astype(int)
         for name, card in deck.cards["bypass_path"].items():
             path = f"{aggregate}.{name}"
+            if "holes" in card:
+                count = number(card, "holes", strict=True)
+                diameter = number(card, "diameter_m", strict=True)
+                if int(count) != count or "A" in card or "P" in card:
+                    raise ValueError(f"{path}: specify an integer hole count and diameter")
+                card = dict(card, A=(count*pi*diameter**2/4,)*2, P=(count*pi*diameter,)*2)
             area, perimeter = np.asarray([card["A"], card["P"]], dtype=float)
             if area.shape != (2,) or np.any(area <= 0) or np.any(perimeter <= 0):
                 raise ValueError(f"{path}: expected positive upper and lower area and wetted perimeter")
@@ -191,6 +208,34 @@ class Geometry:
             self.bypass_paths[path] = card
         if not self.bypass_paths:
             raise ValueError("split_bypass requires bypass_path cards")
+        if any("holes" in card for card in self.bypass_paths.values()):
+            # The parent is reported as an inventory, not solved as another path.
+            group = self.cells[aggregate]
+            group["area"] = sum(self.cells[p]["area"] for p in self.bypass_paths)
+            perimeter = sum(4*self.cells[p]["area"]/self.cells[p]["diameter"] for p in self.bypass_paths)
+            group["diameter"] = 4*group["area"]/perimeter
+            group["volume"] = group["area"]*group["length"]
+
+    def rated_bypass_shares(self, plant, share):
+        """Distribute the rated total at equal distributed friction head."""
+        if not self.resistance_split:
+            areas = {p: self.cells[p]["area"][0] for p in self.bypass_paths}
+            return {p: share * area / sum(areas.values()) for p, area in areas.items()}
+        # Reference inlet properties are common to all paths. The transient
+        # momentum balance uses the actual temperatures and buoyancy per cell.
+        gas = Helium().state(plant["pressure_Pa"], plant["inlet_K"])
+        total = plant["flow_kg_s"] * share
+        def drop(path, mass_flow):
+            c = self.cells[path]
+            shape = PHI_S_PARALLEL_PLATES if c["shape"] == "parallel_plates" else 1.
+            return friction_dp(mass_flow, gas["rho"], gas["mu"], c["length"], c["diameter"],
+                               c["area"], roughness=plant.get("roughness_m", 0.), phi_s=shape).sum()
+        def flows(head):
+            return {p: brentq(lambda m: drop(p, m) - head, 0., total)
+                    for p in self.bypass_paths}
+        upper = min(drop(p, total) for p in self.bypass_paths)
+        head = brentq(lambda dp: sum(flows(dp).values()) - total, 0., upper)
+        return {p: m / plant["flow_kg_s"] for p, m in flows(head).items()}
 
     def add_equipment(self, kind, name, card):
         count = number(card, "n", default=1, minimum=1)
@@ -270,8 +315,7 @@ class Loop:
         self.shares = {name: number(card, "share", strict=True) for name, card in deck.cards["channel"].items()}
         if geometry.bypass_paths:
             total = self.shares.pop(geometry.channels["bypass"])
-            areas = {path: geometry.cells[path]["area"][0] for path in geometry.bypass_paths}
-            self.shares.update({path: total * area / sum(areas.values()) for path, area in areas.items()})
+            self.shares.update(geometry.rated_bypass_shares(plant, total))
         self.loss_cards = deck.cards["loss"]
         routes = list(geometry.routes(closed, include_scs, include_stagnant))
         self.active_connections = []
@@ -339,7 +383,47 @@ class Loop:
         self.core_feed_edges = (self.left == self.upper) & self.core_edges
         self.core_exit_edges = (self.right == self.outlet) & self.core_edges
         self.rated_core_flow = self.rated_flow * np.array([self.shares[node] for node in geometry.core_channels])
+        self.rated_plenum_drop = None
         self._build_tree(tree_edges)
+
+    def bypass_flow_at_head(self, head, density, viscosity):
+        """Friction-only forward capacities at the local temperatures and static plenum drop."""
+        flows = {}
+        for name in self.geometry.bypass_paths:
+            i = self.cells[name]
+            rho, mu = density[i], viscosity[i]
+            drive = head - GRAVITY * (rho @ self.dz[i])
+            def residual(flow):
+                return friction_dp(flow, rho, mu, self.length[i], self.diameter[i], self.area[i],
+                                   roughness=self.roughness, phi_s=self.phi[i]).sum() - drive
+
+            flows[name] = brentq(residual, 0., self.rated_flow)
+        return flows
+
+    def heated_rated_flows(self, state):
+        bypass = self.bypass_flow_at_head(self.rated_plenum_drop, state["rho"], state["mu"])
+        fuel_total = self.rated_flow - sum(bypass.values())
+        if fuel_total <= 0:
+            raise ValueError("Calculated rated bypass exceeds the vessel inlet flow")
+        fuel_nodes = self.geometry.fuel_channels.values()
+        fuel_share = sum(self.shares[n] for n in fuel_nodes)
+        fuel = {n: fuel_total * self.shares[n] / fuel_share for n in fuel_nodes}
+        return np.array([*fuel.values(), *bypass.values()])
+
+    def set_vessel_rated_flows(self, flows):
+        """Commit the converged vessel split to both circuits sharing the core."""
+        fractions = flows / self.rated_flow
+        self.rated_core_flow = flows.copy()
+        self.shares.update(zip(self.geometry.core_channels, fractions, strict=True))
+        self.main_share[self.core_cells] = fractions[:, None]
+        self.main_route[self.core_edges] = fractions[self.core_edge_channel[self.core_edges]]
+        if np.any(self.scs_share[self.core_cells]):
+            self.scs_share[self.core_cells] = fractions[:, None]
+            self.scs_route[self.core_edges] = fractions[self.core_edge_channel[self.core_edges]]
+        cells = self.friction_cells
+        self.inertia = float(np.sum(self.length[cells] * self.main_share[cells]**2 / self.area[cells]))
+        self.shared_inertia = float(np.sum(self.length[cells] * self.main_share[cells]
+                                           * self.scs_share[cells] / self.area[cells]))
 
     def _scs_share(self, node):
         return self.shares.get(node, float(node in self.geometry.core_path or node == self.geometry.scs_node))
@@ -473,26 +557,21 @@ class Loop:
         junction = self.main_route * z_ends * (density[self.left] + density[self.right]) / 2
         return float(-GRAVITY * (local.sum() + junction.sum()))
 
-    def momentum(self, old, dt, driving_head, density, viscosity, check_valve, *, drive=None, valve_drag=0.0, scs=0.0):
-        if drive is not None or valve_drag or scs:
-            def residual(flow):
-                pump_head = drive(flow) if drive is not None else 0.0
-                return ((flow - old) * self.inertia / dt - driving_head - pump_head
-                        + sum(self.loss(flow, density, viscosity, scs)) + valve_drag * flow * abs(flow))
-
-            bound = max(self.rated_flow, abs(old))
-            while residual(-bound) > 0 or residual(bound) < 0:
-                bound *= 2
-            flow = brentq(residual, -bound, bound, xtol=1e-10)
-            return max(0.0, flow) if check_valve else flow
-        no_loss = old + dt * driving_head / self.inertia
-        if no_loss == 0.0 or (check_valve and no_loss < 0):
-            return 0.0
-
-        def residual(flow):
-            return (flow - no_loss) * self.inertia / dt + sum(self.loss(flow, density, viscosity))
-
-        return brentq(residual, *sorted((0.0, no_loss)), xtol=1e-10)
+    def momentum(self, old, dt, driving_head, density, viscosity, check_valve, *, valve_drag=0., pump_slope=0., scs=0.):
+        """Freeze each path resistance at its previous flow, as in MiniLite."""
+        i = self.friction_cells
+        share = self.main_share[i]
+        branch = scs * self.scs_share[i]
+        reference = np.maximum(abs(old * share + branch), 1e-12)
+        resistance = friction_dp(reference, density[i], viscosity[i], self.length[i],
+                                 self.diameter[i], self.area[i], roughness=self.roughness,
+                                 phi_s=self.phi[i]) / reference
+        local = self.loss_coeff * abs(old + scs * self.loss_shared) / density[self.loss_nodes]
+        drag = (resistance * share**2).sum() + local.sum() + valve_drag * abs(old)
+        offset = (resistance * share * branch).sum() + (local * scs * self.loss_shared).sum()
+        inertia = self.inertia / dt
+        flow = (inertia * old + driving_head - offset) / (inertia + drag - pump_slope)
+        return max(0., flow) if check_valve else flow
 
     def reynolds(self, cell_flow, viscosity):
         result = np.zeros(len(self.names))
@@ -538,11 +617,10 @@ class NodalPressure:
 
         self.pump_edge = connections[loop.geometry.pump_junction]
         self.core_paths = tuple(np.flatnonzero(loop.core_edge_channel == i) for i in range(len(loop.core_cells)))
-        hot_exit, = np.flatnonzero(loop.core_exit_edges & (loop.core_edge_channel == 1))
-        bypass_exit, = np.flatnonzero(loop.core_exit_edges & (loop.core_edge_channel == 2))
-        self.bypass_fraction = loop.shares[loop.geometry.channels["bypass"]]
+        self.bypass_fraction = loop.shares.get(loop.geometry.channels["bypass"])
         tree_edges = loop.main_route > 0
-        tree_edges[[self.pump_edge, hot_exit, bypass_exit]] = False
+        tree_edges[self.pump_edge] = False
+        tree_edges[loop.core_exit_edges & (loop.core_edge_channel != 0)] = False
         self.tree = loop.spanning_tree(reference_cell, tree_edges)
 
     def terms(self, edges, flow, density, viscosity):
@@ -566,11 +644,24 @@ class NodalPressure:
         gravity = GRAVITY * (rho * self.dz[:, edges]).sum(axis=0)
         return friction, form, gravity, acc
 
-    def channel_flow(self, flow, density, viscosity):
+    def channel_flow(self, flow, density, viscosity, previous=None):
         """Solve the two heated paths at equal plenum drop while fixing the Type-I bypass share."""
         bypass = flow * self.bypass_fraction
         heated = flow - bypass
         average_edges, hot_edges, _ = self.core_paths
+
+        if previous is not None:
+            # Freeze the local loss slopes for the two paths at the old flow.
+            drops, slopes = [], []
+            for edges, old in zip((average_edges, hot_edges), previous[:2], strict=True):
+                delta = 1e-5 * max(1., abs(old))
+                drop = np.sum(self.terms(edges, old, density, viscosity))
+                shifted = np.sum(self.terms(edges, old + delta, density, viscosity))
+                drops.append(drop)
+                slopes.append((shifted - drop) / delta)
+            hot = (drops[0] - drops[1] + slopes[0] * (heated - previous[0])
+                   + slopes[1] * previous[1]) / sum(slopes)
+            return np.array([heated - hot, hot, bypass])
 
         def difference(hot_flow):
             mean_drop = np.sum(self.terms(average_edges, heated - hot_flow, density, viscosity))
@@ -581,9 +672,14 @@ class NodalPressure:
         hot = brentq(difference, min(0.0, heated) - extent, max(0.0, heated) + extent, xtol=1e-10)
         return np.array([heated - hot, hot, bypass])
 
-    def pressures(self, p_ref, faces, density, viscosity):
+    def pressures(self, p_ref, faces, density, viscosity, core_cell_drop=None):
         loop = self.loop
         drop = np.sum(self.terms(np.arange(len(loop.left)), faces, density, viscosity), axis=0)
+        if core_cell_drop is not None:
+            # Put half the parallel momentum balance on each face of each cell.
+            half = np.zeros(len(loop.names))
+            half[loop.core_cells] = core_cell_drop / 2
+            drop[loop.core_edges] = (half[loop.left] + half[loop.right])[loop.core_edges]
         pressure = np.empty(len(loop.names))
         pressure[self.reference_cell] = p_ref
         for parent, child, edge, sign in self.tree:
@@ -594,175 +690,10 @@ class NodalPressure:
         return pressure, float(inlet), float(outlet)
 
 
-@dataclass(frozen=True)
-class HydraulicState:
-    pressure: np.ndarray
-    faces: np.ndarray
-    mass: np.ndarray
-    release: float
-    momentum_error: float
-
-
-class CellPressureConvergenceError(FloatingPointError):
-    pass
-
-
-class CellPressure:
-    """Implicit helium inventory and face momentum on the complete closed-loop graph."""
-
-    def __init__(self, deck, loop, density, viscosity, release_cell):
-        self.loop = loop
-        self.release_cell = release_cell
-        self.reference = node_id(deck.one("plant")["pressure_ref_node"])
-        self.reference_cell, = loop.cells[self.reference]
-        self.ends = ends = np.stack((loop.left, loop.right))
-        n, m = len(loop.names), len(loop.left)
-        self.incidence = csc_matrix((np.repeat((-1., 1.), m), (ends.ravel(), np.tile(np.arange(m), 2))),
-                                    shape=(n, m))
-        junctions = {name: edge for name, _, _, _, edge in loop.active_connections}
-        self.main_edge = junctions[loop.geometry.pump_junction]
-        self.scs_edge = next((edge for _, _, _, kind, edge in loop.active_connections if kind == "scs_back"), None)
-        pipe = loop.diameter[ends] > 0
-        self.area = np.where(pipe, loop.area[ends], 1.)
-        self.diameter = np.where(pipe, loop.diameter[ends], 1.)
-        self.length = np.where(pipe, loop.length[ends] / 2, 0.)
-        self.phi = loop.phi[ends]
-        self.inertia = (self.length / self.area).sum(axis=0)
-        z_face = (loop.z_out[loop.left] + loop.z_in[loop.right]) / 2
-        self.dz = np.stack((z_face - loop.z[loop.left], loop.z[loop.right] - z_face))
-
-        # Use the deck's calibrated non-core form losses. Calibrate each core
-        # path against a common plenum drop at its specified rated share.
-        self.form = np.zeros(m)
-        for name, (cell, coefficient) in loop.loss_sections.items():
-            if name != "core":
-                edges = (loop.left == cell) & (loop.main_route > 0)
-                if not edges.any():
-                    raise ValueError(f"No outgoing primary face for loss {name}")
-                self.form[edges] += coefficient
-        rated = loop.rated_flow * loop.main_route
-        friction = self.friction(rated, density, viscosity).sum(axis=0)
-        gravity = GRAVITY * (density[ends] * self.dz).sum(axis=0)
-        paths = [loop.core_edge_channel == k for k in range(len(loop.core_cells))]
-        path_drop = np.array([(friction[path] + gravity[path]).sum() for path in paths])
-        target = number(loop.loss_cards["core"], "dp") + np.average(
-            [gravity[path].sum() for path in paths], weights=loop.rated_core_flow)
-        head = max(target, float(path_drop.max()))
-        for path, drop in zip(paths, path_drop, strict=True):
-            edge, = np.flatnonzero(path & loop.core_exit_edges)
-            self.form[edge] += (head - drop) * density[loop.left[edge]] / rated[edge]**2
-
-    def friction(self, flow, density, viscosity):
-        return friction_dp(flow, density[self.ends], viscosity[self.ends], self.length, self.diameter, self.area,
-                           roughness=self.loop.roughness, phi_s=self.phi)
-
-    def device_ports(self, state, density, viscosity, edge):
-        """Pressure at the two ports of a collapsed zero-volume device chain."""
-        q = state.faces[edge]
-        cells = self.ends[:, edge]
-        point_drop = self.form[edge] * q * abs(q) / density[cells[0]]
-        half = friction_dp(q, density[cells], viscosity[cells], self.length[:, edge], self.diameter[:, edge],
-                           self.area[:, edge], roughness=self.loop.roughness, phi_s=self.phi[:, edge])
-        half += GRAVITY * density[cells] * self.dz[:, edge]
-        return float(state.pressure[cells[0]] - half[0] - point_drop), float(state.pressure[cells[1]] + half[1])
-
-    def solve(self, gas, temperature, pressure, faces, *, old=None, dt=None, main_flow=None, scs_flow=0.,
-              pump_head=None, valve_loss=0., valve_drop=None, release_area=0., back_pressure=0., reference_pressure=None):
-        """Solve continuity, EOS and momentum at a fixed end-of-step gas temperature."""
-        pressure, faces = pressure.copy(), faces.copy()
-        weights = self.loop.volume / (gas.r * temperature)
-        viscosity = gas.viscosity(pressure, temperature)
-        fixed = {}
-        if main_flow is not None:
-            fixed[self.main_edge] = main_flow
-        if self.scs_edge is not None:
-            fixed[self.scs_edge] = scs_flow
-        form = self.form.copy()
-        form[self.main_edge] += valve_loss
-        fixed_edges = list(fixed)
-        fixed_values = np.asarray(list(fixed.values()))
-        faces[fixed_edges] = fixed_values
-        incidence = self.incidence
-        q_to_mass = (-incidence).tolil()
-        p_to_momentum = incidence.T.tolil()
-        p_to_momentum[fixed_edges, :] = 0.
-        if old is None:
-            q_to_mass[self.reference_cell, :] = 0.
-        inertia = self.inertia / dt if old is not None else np.zeros_like(faces)
-        old_flow = old.faces if old is not None else faces.copy()
-        release_cell = self.release_cell
-
-        def losses(q, density):
-            drop = (self.friction(q, density, viscosity).sum(axis=0)
-                    + form / density[self.loop.left] * q * abs(q))
-            if pump_head is not None:
-                drop[self.main_edge] -= pump_head(q[self.main_edge], density[self.loop.left[self.main_edge]])
-            if valve_drop is not None:
-                drop[self.main_edge] += valve_drop(q[self.main_edge], density[self.loop.left[self.main_edge]])
-            return drop
-
-        def vent(p):
-            return release_area * gas.mass_flux(p, temperature[release_cell], back_pressure) if release_area else 0.
-
-        def residual(p, q):
-            density = p / (gas.r * temperature)
-            mass = p * weights
-            release = vent(p[release_cell])
-            continuity = -(incidence @ q)
-            if old is None:
-                continuity[self.reference_cell] = np.average(p, weights=weights) - reference_pressure
-            else:
-                continuity += (mass - old.mass) / dt
-                continuity[release_cell] += release
-            momentum = (incidence.T @ p + inertia * (q - old_flow) + losses(q, density)
-                        + GRAVITY * (density[self.ends] * self.dz).sum(axis=0))
-            momentum[fixed_edges] = q[fixed_edges] - fixed_values
-            return continuity, momentum, mass, release, density
-
-        mass_tolerance, pressure_tolerance = 2e-9, 2e-4
-
-        def error(continuity, momentum):
-            if old is None:
-                continuity = continuity.copy()
-                continuity[self.reference_cell] *= mass_tolerance / pressure_tolerance
-            return max(np.max(abs(continuity)) / mass_tolerance, np.max(abs(momentum)) / pressure_tolerance)
-
-        for _ in range(32):
-            continuity, momentum, mass, release, density = residual(pressure, faces)
-            residual_size = error(continuity, momentum)
-            if residual_size <= 1.:
-                return HydraulicState(pressure, faces, mass, release, float(np.max(abs(momentum))))
-
-            diagonal = weights / dt if old is not None else np.zeros_like(weights)
-            if release_area:
-                p = pressure[release_cell]
-                diagonal[release_cell] += (vent(p + 1.) - vent(p - 1.)) / 2
-            p_to_mass = diags(diagonal, format="lil")
-            if old is None:
-                p_to_mass[self.reference_cell, :] = weights / weights.sum()
-            perturbation = 1e-5 * np.maximum(1., abs(faces))
-            slope = inertia + (losses(faces + perturbation, density) - losses(faces - perturbation, density)) / (2 * perturbation)
-            slope[fixed_edges] = 1.
-            jacobian = bmat([[p_to_mass, q_to_mass], [p_to_momentum, diags(slope)]], format="csc")
-            dp, dq = np.split(spsolve(jacobian, -np.r_[continuity, momentum]), [len(pressure)])
-            if not (np.isfinite(dp).all() and np.isfinite(dq).all()):
-                break
-            scale = 1.
-            for _ in range(15):
-                next_pressure, next_faces = pressure + scale * dp, faces + scale * dq
-                if min(next_pressure) > 0 and error(*residual(next_pressure, next_faces)[:2]) < residual_size:
-                    pressure, faces = next_pressure, next_faces
-                    break
-                scale /= 2
-            else:
-                break
-        raise CellPressureConvergenceError(f"Cell pressure momentum/continuity solve failed (scaled residual {residual_size:.3g})")
-
-
 class ParallelCore:
     """One momentum balance per path and a common plenum pressure difference."""
 
-    def __init__(self, loop, density, viscosity):
+    def __init__(self, loop, density, viscosity, *, recover_pressure=False):
         cells = loop.core_cells
         self.area, self.diameter, self.length = loop.area[cells], loop.diameter[cells], loop.length[cells]
         self.dz, self.phi = loop.dz[cells], loop.phi[cells]
@@ -775,38 +706,39 @@ class ParallelCore:
         base = self.friction(self.rated, rho, mu) + gravity
         target = number(loop.loss_cards["core"], "dp") + np.average(gravity, weights=self.rated)
         self.rated_head = max(target, float(base.max()))
-        self.loss_coeff = (self.rated_head - base) * rho[:, -1] / self.rated**2
+        if loop.rated_plenum_drop is not None:
+            self.rated_head = loop.rated_plenum_drop
+            if max(base) > self.rated_head + 1e-4:
+                raise ValueError("Rated vessel split requires a negative local pressure loss")
+        self.loss_coeff = np.maximum(0., self.rated_head - base) * rho[:, -1] / self.rated**2
+        self.cell_drop = None
+        if recover_pressure:
+            self.cell_drop = self.cell_friction(self.rated, rho, mu) + GRAVITY * rho * self.dz
+            self.cell_drop[:, -1] += self.loss_coeff * self.rated**2 / rho[:, -1]
 
     def friction(self, flow, rho, mu):
+        return self.cell_friction(flow, rho, mu).sum(axis=1)
+
+    def cell_friction(self, flow, rho, mu):
         return friction_dp(flow[:, None], rho, mu, self.length, self.diameter, self.area,
-                           roughness=self.roughness, phi_s=self.phi).sum(axis=1)
+                           roughness=self.roughness, phi_s=self.phi)
 
     def advance(self, old, total, dt, density, viscosity):
         rho, mu = density[self.cells], viscosity[self.cells]
         inertia = self.inertance / dt
         gravity = GRAVITY * (rho * self.dz).sum(axis=1)
-        coeff = self.loss_coeff / rho[:, -1]
-
-        def momentum(flow):
-            return inertia * (flow - old) + self.friction(flow, rho, mu) + coeff * flow * abs(flow) + gravity
-
-        flow = old + (total - old.sum()) * (self.rated / self.rated.sum())
-        for _ in range(50):
-            drop = momentum(flow)
-            residual = np.ptp(drop)
-            if residual <= 1e-6:
-                return flow
-            delta = 1e-5 * np.maximum(1.0, abs(flow))
-            slope = (momentum(flow + delta) - momentum(flow - delta)) / (2 * delta)
-            head = np.average(drop, weights=1 / slope)
-            correction = (head - drop) / slope
-            scale = 1.0
-            while np.ptp(momentum(flow + scale * correction)) >= residual:
-                scale /= 2
-                if scale < 1e-6:
-                    raise FloatingPointError("Core channel momentum solve failed to reduce the residual")
-            flow += scale * correction
-        raise FloatingPointError("Core channel momentum solve did not converge")
+        reference = np.maximum(abs(old), 1e-12)
+        wall = self.cell_friction(reference, rho, mu)
+        resistance = wall.sum(axis=1) / reference + self.loss_coeff * abs(old) / rho[:, -1]
+        mobility = 1 / (inertia + resistance)
+        free_flow = mobility * (inertia * old - gravity)
+        head = (total - free_flow.sum()) / mobility.sum()
+        flow = free_flow + mobility * head
+        if self.cell_drop is not None:
+            self.cell_drop = (wall * (flow / reference)[:, None] + GRAVITY * rho * self.dz
+                              + self.length / self.area * ((flow - old) / dt)[:, None])
+            self.cell_drop[:, -1] += self.loss_coeff * abs(old) * flow / rho[:, -1]
+        return flow
 
 
 class Valve:
@@ -835,20 +767,8 @@ class Valve:
         return k / (2 * density * self.area**2)
 
     def opening_at_flow(self, old, dt, flow, density, open_form):
-        """Balance the local valve-section drop with the rate-limited flap position."""
-        lower, upper = self.advance(old, 0., dt), self.advance(old, 1., dt)
-
-        def residual(opening):
-            drag = (open_form / density + self.resistance(opening, density)) * flow * abs(flow)
-            return opening - self.target(drag)
-
-        # The forward pressure loss decreases with opening. Reverse flow seats
-        # the flaps at their closing speed and still sees finite leakage area.
-        if flow <= 0. or residual(lower) >= 0.:
-            return lower
-        if residual(upper) <= 0.:
-            return upper
-        return brentq(residual, lower, upper, xtol=1e-12)
+        drag = (open_form / density + self.resistance(old, density)) * flow * abs(flow)
+        return self.advance(old, self.target(drag), dt)
 
 
 class Circulator:
@@ -875,10 +795,10 @@ class Circulator:
                    (self.b0 * speed**2 + self.b1 * speed * q + self.b2 * q**2))
 
     def coastdown(self, old, flow, rho_ratio, dt):
-        def residual(speed):
-            return speed - old + dt * self.torque(flow, speed, rho_ratio) / (self.inertia * self.omega)
-
-        return brentq(residual, 0.0, old, xtol=1e-11) if old > 0 and residual(0.0) < 0 else 0.0
+        if old <= 0.:
+            return 0.
+        drag = self.torque(flow, old, rho_ratio) / old
+        return old / (1 + dt * drag / (self.inertia * self.omega))
 
     def coastdown_power(self, old, speed, dt):
         """Step-average shaft power from the decrease in rotor kinetic energy."""
@@ -890,12 +810,7 @@ def blowdown(mass, pressure_per_kg, gas, temperature, area, back_pressure, dt):
     lower = back_pressure / pressure_per_kg
     if area == 0 or lower >= mass:
         return mass
-    upper = mass
-    for _ in range(45):
-        mid = (lower + upper) / 2
-        flux = gas.mass_flux(mid * pressure_per_kg, temperature, back_pressure)
-        if mid + dt * area * flux > mass:
-            upper = mid
-        else:
-            lower = mid
-    return (lower + upper) / 2
+    rate = area * gas.mass_flux(mass * pressure_per_kg, temperature, back_pressure)
+    # Freeze the outflow coefficient on the inventory above back pressure.
+    excess = mass - lower
+    return lower + excess / (1 + dt * rate / excess)

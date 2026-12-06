@@ -4,15 +4,18 @@ import argparse
 import csv
 import json
 from pathlib import Path
+from zipfile import ZipFile
 
 import numpy as np
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 if __package__:
-    from .core_cutaway import power_mesh, reactor_mesh
+    from .core_cutaway import axial_materials, power_mesh, reactor_mesh
+    from .plant_view import plant_scene, temperature_series, write_plant_view
 else:
-    from core_cutaway import power_mesh, reactor_mesh
+    from core_cutaway import axial_materials, power_mesh, reactor_mesh
+    from plant_view import plant_scene, temperature_series, write_plant_view
 
 
 DEFAULT_Y = ("core_inlet_K", "core_outlet_K", "fuel_center_K", "vessel_K", "pressure_Pa")
@@ -54,6 +57,70 @@ def read_temperatures(directory, time):
     if len(time) == 1:
         return time, {name: values[:1] for name, values in columns.items()}, True
     return time[[0, -1]], columns, True
+
+
+def sampled_system_history(directory, frames):
+    """Read only the displayed frames of long (multi-GB) system-temperature runs."""
+    archive = directory / "cell_history.npz"
+    recorded = None
+    indices = set()
+    if archive.is_file():
+        with np.load(archive) as data:
+            recorded, names = data["time_s"], data["names"].tolist()
+        indices = set(np.linspace(0, len(recorded)-1, min(frames, len(recorded)), dtype=int))
+
+    fields = ("time_s", "power_W", "rccs_W", "fuel_center_K", "vessel_K", "pressure_Pa")
+    scs_fields = ("scs_W", "scs_flow_kg_s", "device.420.opening")
+    rows = []
+    with (directory / "history.csv").open(encoding="utf-8-sig", newline="") as file:
+        reader = csv.reader(file)
+        header = next(reader, [])
+        if all(k in header for k in scs_fields):
+            fields += scs_fields
+        cols = [header.index(k) for k in fields]
+        previous = -np.inf
+        count = 0
+        for i, row in enumerate(reader):
+            t = float(row[cols[0]])
+            if not np.isfinite(t) or t <= previous:
+                raise ValueError("time_s must be finite and strictly increasing")
+            if recorded is not None and (i >= len(recorded) or t != recorded[i]):
+                raise ValueError("cell_history.npz and history.csv have different time axes")
+            if i == 0 or i in indices:
+                rows.append([float(row[j]) for j in cols])
+            previous, count = t, i+1
+        if not count or (recorded is not None and count != len(recorded)):
+            raise ValueError("Missing or inconsistent history rows")
+        if recorded is None and count > 1:
+            rows.append([float(row[j]) for j in cols])
+    history = dict(zip(fields, np.asarray(rows).T, strict=True))
+    time = history["time_s"]
+    if recorded is None:
+        _, temperatures, _ = read_temperatures(directory, time)
+        return history, temperatures, True
+
+    # npz members are compressed NPY arrays. Advance in file order so a long
+    # transient never needs a full uncompressed state matrix in memory or on disk.
+    samples = sorted(indices)
+    with ZipFile(archive) as zipped, zipped.open("temperature_K.npy") as file:
+        version = np.lib.format.read_magic(file)
+        read_header = (np.lib.format.read_array_header_1_0 if version == (1, 0)
+                       else np.lib.format.read_array_header_2_0)
+        shape, fortran, dtype = read_header(file)
+        if shape != (len(recorded), len(names)) or dtype.kind not in "fiu":
+            raise ValueError("Temperature matrix must have one numeric value per time and state")
+        values = np.empty((len(samples), len(names)))
+        if fortran:
+            for j in range(len(names)):
+                column = np.frombuffer(file.read(len(recorded) * dtype.itemsize), dtype)
+                values[:, j] = column[samples]
+        else:
+            start = file.tell()
+            stride = len(names) * dtype.itemsize
+            for j, i in enumerate(samples):
+                file.seek(start + int(i) * stride)
+                values[j] = np.frombuffer(file.read(stride), dtype)
+    return history, dict(zip(names, values.T, strict=True)), False
 
 
 def unit(name):
@@ -187,7 +254,8 @@ def main(argv=None):
                         help="case name under htgr_lite/outputs or path to a result directory")
     parser.add_argument("--y", nargs="+", metavar="COLUMN", help="numeric columns to plot against time")
     parser.add_argument("--list", nargs="?", const="", metavar="FILTER", help="list numeric columns (optional text filter)")
-    parser.add_argument("--geometry", nargs="+", choices=("temperature", "coolant-temperature", "pressure", "power"),
+    parser.add_argument("--geometry", nargs="+", choices=("system-temperature", "temperature", "coolant-temperature",
+                                                         "pressure", "power"),
                         help="create one or more interactive 3D views")
     parser.add_argument("--time-unit", choices=SECONDS_PER_UNIT, default="s")
     parser.add_argument("--frames", type=int, default=60, help="maximum saved time samples in each 3D slider")
@@ -201,17 +269,21 @@ def main(argv=None):
         directory = Path(__file__).resolve().parent / "outputs" / directory
     output = args.output or directory / "plots"
     try:
-        history = read_history(directory / "history.csv")
+        system_only = (set(args.geometry or ()) == {"system-temperature"}
+                       and args.y is None and args.list is None)
+        if system_only:
+            history, temperatures, legacy = sampled_system_history(directory, args.frames)
+        else:
+            history = read_history(directory / "history.csv")
+            temperatures, legacy = {}, True
         time = history.pop("time_s")
         if not np.isfinite(time).all() or np.any(np.diff(time) <= 0):
             raise ValueError("time_s must be finite and strictly increasing")
-        temperatures = {}
-        legacy = True
         temperature_time = time
         has_cell_history = (directory / "cell_history.npz").is_file()
         cell_time_series = has_cell_history and (args.list is not None or args.y is not None)
-        temperature_geometry = bool({"temperature", "coolant-temperature"}.intersection(args.geometry or ()))
-        if cell_time_series or temperature_geometry:
+        temperature_geometry = bool({"system-temperature", "temperature", "coolant-temperature"}.intersection(args.geometry or ()))
+        if not system_only and (cell_time_series or temperature_geometry):
             temperature_time, temperatures, legacy = read_temperatures(directory, time)
 
         data = history | ({} if legacy else temperatures)
@@ -235,7 +307,16 @@ def main(argv=None):
             for mode in dict.fromkeys(args.geometry):
                 times = time if mode in ("power", "pressure") else temperature_time
                 indices = np.linspace(0, len(times) - 1, min(len(times), args.frames), dtype=int)
-                if mode == "temperature":
+                if mode == "system-temperature":
+                    scene = plant_scene(geometry, axial_materials(geometry, directory), temperatures)
+                    series = temperature_series(directory.name, times, temperatures, indices, time, history)
+                    series.update(timeUnit=args.time_unit, endpoints=legacy)
+                    output.mkdir(parents=True, exist_ok=True)
+                    path = output / "geometry_system_temperature.html"
+                    write_plant_view(path, scene, series)
+                    print(path.resolve())
+                    continue
+                elif mode == "temperature":
                     fig, updates = reactor_mesh(geometry, temperatures, indices, directory)
                     title = "Core temperature and nodalization"
                     caption = "Model elevations on both panels · Path spacing is schematic · Hover to inspect a cell"

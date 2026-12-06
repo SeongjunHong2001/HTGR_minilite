@@ -106,6 +106,19 @@ class Deck:
         """Identify model cards independently of the pressure solver and output paths."""
         cards = {kind: list(group.items()) for kind, group in self.cards.items()
                  if kind not in ("case", "signal") and group}
+        if case.get("fuel_rings") is False:
+            cards["fuel_grouping"] = "average_hot"
+        for key in ("he_enclosure_convection", "cavity_enclosure_convection", "plenum_floor_convection",
+                    "rated_bypass_at_core_dp", "local_barrel_film", "barrel_gap_faces", "asymmetric_barrel_film",
+                    "split_central_reflector"):
+            if case.get(key):
+                cards[key] = True
+        if case.get("resolved_bypass_geometry"):
+            cards["resolved_bypass_geometry"] = {
+                key: case.get(key) for key in ("hot_neighbors", "reflector_barrel_gap_m",
+                                               "shared_barrel_faces", "outer_reflector_rows", "fuel_rings")}
+        if case.get("permanent_radial_nodes", 1) != 1:
+            cards["permanent_radial_nodes"] = case["permanent_radial_nodes"]
         cards["signal"] = {case[k]: self.cards["signal"][case[k]]
                            for k in ("power", "flow", "pressure", "shutdown", "break", "scs") if k in case}
         encoded = json.dumps(cards, sort_keys=True, separators=(",", ":"), allow_nan=False,
@@ -116,6 +129,85 @@ class Deck:
         if len(self.cards[kind]) != 1:
             raise ValueError(f"Expected exactly one {kind} card")
         return next(iter(self.cards[kind].values()))
+
+    def with_resolved_bypass_geometry(self, case):
+        """Use the same physical openings for hydraulic and thermal inventories."""
+        resolved = copy(self)
+        resolved.cards = dict(self.cards)
+        paths = resolved.cards["bypass_path"] = dict(self.cards["bypass_path"])
+        rings = resolved.cards["ring"] = dict(self.cards["ring"])
+        core = self.one("core")
+        barrel = paths["barrel_gap"]
+        ro = rings["core_barrel"]["ri"]
+        if not np.isclose(barrel["A"][0], barrel["A"][1]):
+            raise ValueError("A cylindrical barrel gap requires a constant area")
+        ri = (ro - case["reflector_barrel_gap_m"] if "reflector_barrel_gap_m" in case
+              else np.sqrt(ro**2 - barrel["A"][0] / pi))
+        if not rings["permanent_reflector"]["ri"] < ri < ro:
+            raise ValueError("Invalid permanent reflector or barrel-gap width")
+        rings["permanent_reflector"] = dict(rings["permanent_reflector"], ro=ri)
+        area, perimeter = pi * (ro**2 - ri**2), 2 * pi * (ro + ri)
+        paths["barrel_gap"] = dict(barrel, A=(area, area), P=(perimeter, perimeter))
+        if "reflector_barrel_gap_m" in case:
+            channels = resolved.cards["channel"] = dict(self.cards["channel"])
+            bypass, = (name for name, card in channels.items() if card["role"] == "bypass")
+            parent = channels[bypass]
+            channels[bypass] = dict(parent, A=np.asarray(parent["A"]) + (area - barrel["A"][0]))
+        if not case.get("fuel_rings"):
+            gap = paths["fuel_gap"]
+            # Six faces of the representative interior hot column. Each gap has
+            # one hot wall and one average wall. The remaining walls are average.
+            faces = case.get("hot_neighbors", 6)
+            if faces:
+                if not 0 < faces <= 6 or faces != int(faces):
+                    raise ValueError("Hot-column interface count must be an integer in [1, 6]")
+                contact = 2 * faces * core["block_pitch"] / np.sqrt(3.)
+                fraction = contact / np.asarray(gap["P"])
+                if np.any(fraction >= 1):
+                    raise ValueError("Hot-column perimeter exceeds available fuel gap")
+                for name, weight, wall in (("fuel_gap", 1 - fraction, "average_gap"),
+                                           ("hot_interface", fraction, "hot_interface")):
+                    paths[name] = dict(gap, wall=wall, A=weight * gap["A"], P=weight * gap["P"])
+                resolved.order = [*self.order, ("bypass_path", "hot_interface")]
+        return resolved
+
+    def with_outer_reflector_rows(self):
+        """Partition the existing graphite annulus and its bypass inventory."""
+        resolved = copy(self)
+        resolved.cards = self.cards.copy()
+        rings = resolved.cards["ring"] = self.cards["ring"].copy()
+        paths = resolved.cards["bypass_path"] = self.cards["bypass_path"].copy()
+        outer = rings["outer_reflector"]
+        core = self.one("core")
+        # Equivalent cylindrical first row, one block pitch thick. The balance
+        # represents the incomplete second row in the hexagonal loading.
+        middle = outer["ri"] + core["block_pitch"]
+        inner_face = middle - core["block_gap"] / 2
+        outer_face = middle + core["block_gap"] / 2
+        if not outer["ri"] < inner_face < outer_face < outer["ro"]:
+            raise ValueError("Outer reflector rows require two positive graphite widths")
+        rings["outer_reflector"] = dict(outer, ro=inner_face)
+        rings["outer_reflector_2"] = dict(outer, ri=outer_face, share=0.)
+        gap = paths.pop("outer_gap")
+        area = np.pi * (outer_face**2 - inner_face**2)
+        perimeter = 2 * np.pi * (inner_face + outer_face)
+        remaining_area = np.asarray(gap["A"]) - area
+        remaining_perimeter = np.asarray(gap["P"]) - perimeter
+        if np.any(remaining_area <= 0) or np.any(remaining_perimeter <= 0):
+            raise ValueError("Interface exceeds the specified outer bypass inventory")
+        inner_area = inner_face**2 - outer["ri"]**2
+        fraction = inner_area / (inner_area + outer["ro"]**2 - outer_face**2)
+        paths["outer_interface"] = dict(gap, wall="outer_interface", A=(area, area),
+                                        P=(perimeter, perimeter))
+        for name, wall, weight in (("outer_gap_1", "outer_reflector", fraction),
+                                   ("outer_gap_2", "outer_reflector_2", 1 - fraction)):
+            paths[name] = dict(gap, wall=wall, A=weight * remaining_area,
+                               P=weight * remaining_perimeter)
+        resolved.order = [(kind, name) for kind, name in self.order if (kind, name) != ("bypass_path", "outer_gap")]
+        resolved.order.extend(("bypass_path", name) for name in ("outer_interface", "outer_gap_1", "outer_gap_2"))
+        resolved.order.append(("ring", "outer_reflector_2"))
+        # All outer control-rod holes belong to the first replaceable row.
+        return resolved
 
     def with_fuel_rings(self):
         """Resolve the two source channel inventories into disjoint radial fuel paths."""
@@ -258,8 +350,18 @@ def node_id(value):
 
 def grid(fields):
     starts = tuple(np.atleast_1d(fields.get("grid_s", 0.0)))
-    steps = tuple(np.atleast_1d(fields.get("dt_s", 0.5)))
+    steps = tuple(np.atleast_1d(fields.get("dt_s", 0.1)))
     if (starts[0] != 0 or len(starts) != len(steps) or not np.all(np.isfinite([starts, steps]))
             or any(a >= b for a, b in zip(starts, starts[1:])) or min(steps) <= 0):
         raise ValueError("grid_s must increase from zero with one positive dt_s per interval")
     return starts, steps
+
+
+def grid_index(time, interval):
+    """Return the integer tick on a uniform time grid."""
+    if not isfinite(time) or not isfinite(interval) or interval <= 0 or time < 0:
+        raise ValueError("Time must be nonnegative and the interval positive and finite")
+    tick = round(time / interval)
+    if (time > 0 and tick == 0) or abs(time - tick * interval) > 4 * np.spacing(max(time, interval)):
+        raise ValueError(f"{time:g} s is off the {interval:g} s time grid")
+    return tick

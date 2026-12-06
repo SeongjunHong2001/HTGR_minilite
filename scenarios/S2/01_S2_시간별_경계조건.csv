@@ -1,0 +1,13 @@
+﻿time_s,value,unit,quantity,scenario,interpolation,status,source
+0,157.1,kg/s,forced_inlet_flow,S2_benchmark_reference,linear,원문,R6 reference design and Table 26 PDF pp.52-53; comparison profile
+30,0,kg/s,forced_inlet_flow,S2_benchmark_reference,hold,원문,R6 reference design and Table 26 PDF pp.52-53; comparison profile
+0,6390000,Pa,system_pressure,S2_pressure_sensitivity,linear,원문,R6 reference design and Table 26 PDF pp.52-53; comparison profile
+30,5000000,Pa,system_pressure,S2_pressure_sensitivity,hold,원문,R6 reference design and Table 26 PDF pp.52-53; comparison profile
+0,157.1,kg/s,forced_inlet_flow,S2_R6_text_20s_sensitivity,linear,원문,R6 reference design and section 10.1.2 PDF p.52; comparison profile
+20,0,kg/s,forced_inlet_flow,S2_R6_text_20s_sensitivity,hold,원문,R6 section 10.1.2 PDF p.52; comparison profile
+0,6390000,Pa,system_pressure,S2_R6_text_20s_sensitivity,linear,원문,R6 reference design and section 10.1.2 PDF p.52; comparison profile
+20,5000000,Pa,system_pressure,S2_R6_text_20s_sensitivity,hold,원문,R6 section 10.1.2 PDF p.52; comparison profile
+0,0,kg/s,scs_helium_flow,S2,hold,원문,R6 section 10.1.2 PDF p.52
+0,0,W,core_to_sg_heat_rate,S2_provisional,hold,가정,R19 section 5.2.1.5.5 PDF p.55; thermal isolation adopted for S2
+0,303.15,K,rccs_radial_top_temperature,S2_and_S3_benchmark_reference,hold,계산,NEA/NSC/R(2017)4 Table I.10 p.39 conversion from degC
+0,0,W/m2,rpv_bottom_external_heat_flux,S2_and_S3_benchmark_reference,hold,원문,NEA/NSC/R(2017)4 Table I.10 p.39 adiabatic
