@@ -4,7 +4,7 @@ import xml.etree.ElementTree as ET
 import numpy as np
 from htgr_lite.minilite.sim import Simulation
 
-OUT=Path('output')
+OUT = Path('output') / 'diagrams'
 GAS='#d4e8f7'; SOL='#e6d3a7'; FUEL='#efa463'; STEEL='#b7c7ce'; WATER='#c4dfc7'; SURF='#edb2a7'; HOT='#f4d5c5'
 INK='#1b3641'; TEAL='#166762'; SUB='#425a64'
 def build(case,stem):

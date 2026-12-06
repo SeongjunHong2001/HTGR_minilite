@@ -21,3 +21,5 @@ python -m htgr_lite.plot_results output/primary/s-primary --geometry system-temp
 ```
 
 기본 결과 경로는 `htgr_lite/outputs/<사례>/`입니다. `--output`으로 다른 출력 루트를 지정할 수 있습니다. 계산으로 생성하는 이력, 요약 JSON, 그림은 Git에서 제외합니다. [입력 형식과 결과 항목](htgr_lite/README.md)
+
+S2 노드화도가 필요하면 저장소 루트에서 `python -m htgr_lite.s2_nodal_diagram`을 실행합니다. 기본·보완형 SVG 두 장은 `output/diagrams/`에 생성됩니다.
