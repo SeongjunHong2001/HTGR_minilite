@@ -51,15 +51,16 @@ function displayPosition(k, p) {
 const position = k => displayPosition(k,parts[k].point);
 const partTitle = k => sgNames[cells[k]?.path] || parts[k].title;
 const number = (v, digits=1) => v.toLocaleString("ko-KR", {maximumFractionDigits:digits});
+const playbackTime = new Intl.NumberFormat("ko-KR", {minimumFractionDigits:2, maximumFractionDigits:2});
 const temp = k => {
   const v = run().cells[frame][indexByName.get(k)];
   return Number.isFinite(v) ? v / 10 : null;
 };
 function timeLabel(seconds) {
   const unit = series.timeUnit;
-  if (unit === "s" || (!unit && seconds < 3600)) return number(seconds, 4) + "초";
-  if (unit === "min") return number(seconds / 60, 5) + "분";
-  return number(seconds / 3600, 6) + "시간";
+  if (unit === "s" || (!unit && seconds < 3600)) return playbackTime.format(seconds) + "초";
+  if (unit === "min") return playbackTime.format(seconds / 60) + "분";
+  return playbackTime.format(seconds / 3600) + "시간";
 }
 function branchTitle(k) {
   const label = cells[model.byNode[k][0]].title;
@@ -450,10 +451,13 @@ function updateGrid() {
   }
 }
 function updateTime() {
+  // 슬라이더에서 선택한 시각의 저장값을 읽는다. 화면에서는 출력을 MW로, 절대온도를 °C로 바꾸어 표시한다.
   const ts=times(), sample=run().metrics[frame], paths=run().paths?.[frame];
   el("slider").max=ts.length-1;el("slider").value=frame;
   el("slider").disabled=el("play").disabled=ts.length<2;
-  el("time").textContent=timeLabel(ts[frame]);el("slider").setAttribute("aria-valuetext",el("time").textContent);
+  const label=timeLabel(ts[frame]);
+  el("time").textContent=el("time").title=label;
+  el("slider").setAttribute("aria-valuetext",label);
   const status=el("status");status.replaceChildren();
   pair(status,"노심 출력",number(sample[0]/1e6,3)+" MW");pair(status,"RCCS 방열",number(sample[1]/1e6,3)+" MW");
   pair(status,"연료 중심 최고",number(sample[2]-273.15)+" °C");pair(status,"용기 최고",number(sample[3]-273.15,2)+" °C");

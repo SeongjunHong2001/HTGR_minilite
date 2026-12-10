@@ -16,11 +16,13 @@ button,select,summary,input[type=range]{cursor:pointer}button:disabled{opacity:.
 button:focus-visible,select:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid #58898a;outline-offset:2px}
 button[aria-pressed=true]{color:white;background:var(--teal);border-color:var(--teal)}
 label{color:var(--muted);font-size:13px}input{accent-color:var(--teal)}
-nav,.group,.controls,#timing,.playline,.legend{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+nav,.group,.controls,#timing,.legend{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 nav{padding:10px 0;border-block:1px solid var(--line);justify-content:space-between}
 .group{gap:3px}.controls{gap:8px}.modes{border-left:1px solid var(--line);padding-left:10px}
-#timing{background:#e8efea;padding:10px 14px;gap:20px}.playline{flex:1;min-width:min(100%,320px)}
-#time{font-size:19px;min-width:5ch;font-variant-numeric:tabular-nums}.slide{flex:1;display:grid;min-width:90px}
+#timing{background:#e8efea;padding:10px 14px;gap:20px}
+.playline{flex:1;display:grid;grid-template-columns:5rem 10rem minmax(0,1fr);align-items:center;gap:10px;min-width:min(100%,320px)}
+#time{font-size:19px;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.slide{display:grid;min-width:0}.slide input{min-width:0}
 .chart{width:36%;display:flex;gap:8px;align-items:center;border-left:1px solid var(--line);padding-left:16px}
 .chart small{min-width:65px;max-width:105px;color:var(--muted)}#trace{width:100%;min-width:0;height:38px;cursor:pointer}
 #atlas{display:grid;grid-template-columns:minmax(0,1fr) minmax(230px,275px);gap:20px;margin:14px 0}
@@ -40,8 +42,9 @@ td,th{padding:4px 8px;border-bottom:1px solid #d2ddd6;text-align:right}th:first-
 #channels td{padding:1px}#channels button{width:100%;border:0;padding:3px 0;font-size:12px}#channels th{text-align:center}
 #pathsBox table{max-width:770px}a{color:#285f66}footer{padding-top:8px}
 .print .interactive,.print nav,.print #flatMap,.print #pathsBox,.print .slide,.print #play{display:none}
+.print .playline{display:block}
 @media(max-width:850px){main{padding:14px}#atlas{grid-template-columns:1fr}.chart{width:100%;border:0;padding:0}header{flex-wrap:wrap;gap:4px}.modes{border:0;padding:0}}
-@media(max-width:520px){.controls{gap:5px}#timing{gap:4px}.playline{gap:6px}nav select,nav button{font-size:12px}#trace{height:30px}}
+@media(max-width:520px){.controls{gap:5px}#timing{gap:4px}.playline{grid-template-columns:5rem minmax(0,1fr);gap:6px}.slide{grid-column:1/-1}nav select,nav button{font-size:12px}#trace{height:30px}}
 </style>
 </head>
 <body><main>

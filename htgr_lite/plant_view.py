@@ -429,6 +429,8 @@ def plant_scene(g, materials, state_names):
 
 
 def temperature_series(label, time, temperatures, indices, history_time, history):
+    # 색으로 표시할 셀 온도와 옆에 보여 줄 계통 출력을 같은 저장 시각으로 맞춘다.
+    # 셀 온도는 화면 파일의 크기를 줄이기 위해 0.1 °C 단위의 정수로 담는다.
     names = list(temperatures)
     values = np.column_stack([temperatures[k][indices] for k in names])
     if not np.isfinite(values).all():
