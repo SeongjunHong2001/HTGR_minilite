@@ -37,12 +37,14 @@ python -m htgr_lite.plot_results output/presentation/s1b --geometry system-tempe
 
 ## S2 스크램 시각 민감도
 
-두 사람이 저장소 루트에서 자신에게 배정된 명령을 실행합니다. [개별 입력 덱](scenarios/s2-scram/decks/)은 제어봉 삽입 시작 시각 `scram_s`를 샘플마다 지정합니다.
+네 사람이 저장소 루트에서 자신에게 배정된 명령을 실행합니다. [개별 입력 덱](scenarios/s2-scram/decks/)은 제어봉 삽입 시작 시각 `scram_s`를 샘플마다 지정합니다.
 
 | 담당 | 실행 순서 (초) | 실행 명령 |
 | --- | --- | --- |
-| A | 42, 52, 62, 72 | `python scenarios/s2-scram/run_group.py A` |
-| B | 57, 47, 67 | `python scenarios/s2-scram/run_group.py B` |
+| A | 42, 72 | `python scenarios/s2-scram/run_group.py A` |
+| B | 47, 67 | `python scenarios/s2-scram/run_group.py B` |
+| C | 52, 62 | `python scenarios/s2-scram/run_group.py C` |
+| D | 57 | `python scenarios/s2-scram/run_group.py D` |
 
 각 계산은 `--dt 0.1 --end 360000 --save-interval 10`으로 실행하며 결과는 `output/s2-scram/scram-NNNs/s2/`에 저장합니다. 명령 끝에 `--dry-run`을 붙이면 케이스별 실행 명령이 출력됩니다. 특정 케이스만 실행하려면 출력된 해당 명령을 사용합니다. 취합할 파일은 각 결과 폴더의 `summary.json`과 `history.csv`입니다.
 

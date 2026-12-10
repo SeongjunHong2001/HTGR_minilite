@@ -9,7 +9,7 @@ import sys
 REPO = Path(__file__).resolve().parents[2]
 DECKS = Path("scenarios/s2-scram/decks")
 OUTPUT = Path("output/s2-scram")
-GROUPS = {"A": (42, 52, 62, 72), "B": (57, 47, 67)}
+GROUPS = {"A": (42, 72), "B": (47, 67), "C": (52, 62), "D": (57,)}
 
 
 def main():
