@@ -21,7 +21,7 @@ volume    350                       label=mc_inlet_mlsv V=2.6 A=1.039 z=8.2:8.2
 channel   200                       role=average A=1.3308:1.3308:1.3308:1.3308:1.3308:1.3308:1.3308:1.3308:1.3308:1.3308:1.3308:1.3308:1.3308:1.4222:1.4164:1.375:1.3739 D=0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.068:0.067:0.116 share=0.8784848484848485 power=0.98484848 columns=53:12
 channel   210                       role=hot A=0.02096:0.02096:0.02096:0.02096:0.02096:0.02096:0.02096:0.02096:0.02096:0.02096:0.02096:0.02096:0.02096:0.022335:0.02179:0.021154:0.021137 D=0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.068:0.067:0.116 share=0.013515151515151515 power=0.01515152 columns=1:0
 channel   220                       role=bypass A=0.41015:0.41015:0.41015:0.41015:0.41015:0.41015:0.41015:0.41015:0.41015:0.41015:0.41015:0.41015:0.41015:0.18165:0.18165:0.18165:0.18165 D=0.00655673498097644:0.00655673498097644:0.00655673498097644:0.00655673498097644:0.00655673498097644:0.00655673498097644:0.00655673498097644:0.00655673498097644:0.00655673498097644:0.00655673498097644:0.00655673498097644:0.00655673498097644:0.00655673498097644:0.00299017267773955:0.00299017267773955:0.00299017267773955:0.00299017267773955 share=0.108 power=0.0 shape=parallel_plates block_share=0.015 rod_boundary_z=3.9181
-* Optional three-ring comparison only. The common plant uses channels 200 and 210.
+* 아래 세 링이 기본 사례에서 헬륨이 연료를 식히는 통로다. 위의 200·210은 이 통로들의 단면적과 둘레를 만드는 원자료다.
 * OECD/NEA MHTGR-350 loading, inner to outer. Columns = standard:RSC.
 * INL/EXT-10-19803 section 8.1.1: uniform radial power per gross fuel-block volume.
 fuel_ring 201                       role=inner columns=6:12 relative_density=1
@@ -125,72 +125,26 @@ scs       cooler                    node=400 tubes=43 tube_D=0.0222 tube_length=
 release   primary                   node=110 cd=0.8 back_Pa=100000 open_Pa=7180000 close_Pa=6100000 rated_kg_s=11.3 ref_K=528.15 relief_back_Pa=101325
 
 * 출력과 유량은 정격 대비 비율, 압력·방출 면적·SCS는 절대값.
+* 예를 들어 유량표에서 0.9는 정격의 90%이고 scs-ramp의 11.7은 정지냉각 유량 11.7 kg/s이다.
 * shutdown 표의 시간 원점은 각 케이스의 스크램 신호이다.
 signal shutdown t_s=0:10:100:3600:18000:36000:72000:108000:864000:8640000:100984320 values=1:0.065:0.038:0.015:0.0085:0.0077:0.0066:0.0056:0.0037:0.00097:0.00004
-* S3는 정지 후 첫 10초 총출력 램프 이후 PSID Table 4.2-15 값을 로그–로그로 보간한다.
-signal shutdown-dcc t_s=0:10:100:3600:18000:36000:72000:108000:864000:8640000:100984320 values=1:0.065:0.038:0.015:0.0085:0.0077:0.0066:0.0056:0.0037:0.00097:0.00004 mode=loglog
 * PCC 기본 이력은 스크램 후 3초까지 6.5%로 감소하고, 10시간까지 PSID를 따른 뒤 26시간부터 INL 비교용 추정 곡선에 연결된다.
-* shutdown-pcc-psid와 shutdown-pcc-low는 S-core의 원표·낮은 역외삽 민감도다.
-signal shutdown-pcc-low mode=loglog t_s=0:3:10:100:3600:14400:14430:93600:129600:151200:216000:277200:302400:324000:432000:540000:597600:864000:8640000:100984320 values=1.0:0.065:0.065:0.038:0.015:0.009196430139052972:0.008827060612294102:0.004974771428571429:0.004502228571428572:0.004294914285714286:0.0038351428571428573:0.003525:0.003423857142857143:0.0033428571428571426:0.0030109142857142855:0.0027607714285714288:0.0026506:0.0024628363338263615:0.0006456624983274515:2.662525766298769e-05
-signal shutdown-pcc-psid mode=loglog t_s=0:3:10:100:3600:18000:36000:72000:108000:864000:8640000:100984320 values=1.0:0.065:0.065:0.038:0.015:0.0085:0.0077:0.0066:0.0056:0.0037:0.00097:4e-05
 signal shutdown-pcc t_s=0.0:3.0:10.0:100.0:3600.0:18000.0:36000.0:93600.0:129600.0:151200.0:216000.0:277200.0:302400.0:324000.0:432000.0:540000.0:597600.0:864000.0:8640000.0:100984320.0 values=1.0:0.065:0.065:0.038:0.015:0.0085:0.0077:0.004974771428571429:0.004502228571428572:0.004294914285714286:0.0038351428571428573:0.003525:0.003423857142857143:0.0033428571428571426:0.0030109142857142855:0.0027607714285714288:0.0026506:0.0024628363338263615:0.0006456624983274515:2.662525766298769e-05 mode=loglog
 signal flow30 t_s=0:30 values=1:0
-signal flow60 t_s=0:60 values=1:0
-signal flow20 t_s=0:20 values=1:0
-signal pressure-pcc t_s=0:30 values=6390000:5000000
-signal pressure-dcc t_s=0:20 values=6390000:100000
-signal break-dcc t_s=0 values=0.00817 mode=step
-signal break-transient t_s=0:1:1.1 values=0:0:0.00817
 signal scs-ramp t_s=0:310:450 values=0:0:11.7
-signal scs-start t_s=0:311:371 values=0:0:10.2
-signal scs-cycle t_s=0:20:40:160:180 values=0:0:5:5:0
-signal power-step t_s=0:400:500 values=1:0.8:0.7 mode=step
-signal power-linear t_s=0:400:420:450:480:600 values=1:1:0.8:0.8:0.8857142857142857:0.5
-signal power-80 t_s=0:400:420 values=1:1:0.8 mode=cosine
-signal power-50 t_s=0:400:460 values=1:1:0.5 mode=cosine
-signal power-change t_s=0:10:15 values=1:1:0.8
-signal flow-linear t_s=0:400:420:600 values=1:1:0.9:0.9
 
-* S0, S1, S1b and S2 use the MiniLite accident example fixed dt of 0.1 s.
-case s0 domain=core description="Ex2b 노심 정상과 10초 유지" end_s=10 dt_s=0.1 pressure_Pa=6390000 fixed_rccs=true fuel_rings=true split_bypass=true resolved_bypass_geometry=true parallel_core=true shared_barrel_faces=true outer_reflector_rows=true axial_peak_mean=1.2 permanent_radial_nodes=3 rpv_axial_joints=true heads=both plenum_shield=true he_enclosure_convection=true cavity_enclosure_convection=true plenum_floor_convection=true rated_bypass_at_core_dp=true local_barrel_film=true barrel_gap_faces=true asymmetric_barrel_film=true
-* 같은 정격 플랜트에서 S1·S1b·S2를 시작한다. SCS는 기동 명령을 받을 때까지 대기한다.
-case s0-loop extends=s0 domain=loop description="공통 폐루프 정격 정상상태와 10초 유지" end_s=10 dt_s=0.1 scs_installed=true check_valve=true relief=true sg_model=SG-R sg_retained_profile=true duct_wall=true sg_vessel=true fixed_rccs=false stagnant_volumes=state pressure_Pa=6337300
-case s0-loop-nodal extends=s0 domain=loop description="정상 노달도와 고정 열경계 검산" end_s=10 dt_s=0.1 fixed_rccs=true sg_model=SG-0 stagnant_volumes=comparison_only nodal_pressure=true pressure_Pa=6337300
+* model primary는 모든 운전·사고에서 사용할 장치, 연료 링, 재료, 열이 빠져나가는 경로를 한 번 정한다.
+* case는 이 플랜트에서 어느 장치에 언제 어떤 일이 생기는지 적는다. extends는 이전 사례의 사건을 이어받는다.
+* end_s는 관찰 종료 시각(초), dt_s는 한 번의 계산으로 진행하는 시간(초)이다.
+* 이 덱의 모든 사례는 기본 0.1초 고정 간격이다. 실행한 계산의 실제 간격은 각 결과 폴더의 summary.json에서 확인한다.
+model primary domain=loop fuel_rings=true split_bypass=true resolved_bypass_geometry=true parallel_core=true shared_barrel_faces=true outer_reflector_rows=true axial_peak_mean=1.2 permanent_radial_nodes=1 rpv_axial_joints=true heads=both plenum_shield=true he_enclosure_convection=true cavity_enclosure_convection=true plenum_floor_convection=true rated_bypass_at_core_dp=true local_barrel_film=true barrel_gap_faces=true asymmetric_barrel_film=true scs_installed=true check_valve=true relief=true sg_model=SG-R sg_retained_profile=true duct_wall=true sg_vessel=true fixed_rccs=false stagnant_volumes=state pressure_Pa=6337300
+* 모든 사고는 같은 정격 플랜트에서 시작한다. SCS는 기동 명령을 받을 때까지 대기한다.
+* trip_s는 주순환기 구동 정지, scram_s는 원자로 정지, isolate_s는 증기발생기 격리 시각이다.
+* scs_start_s는 정지냉각 기동 명령 시각이다. 실제 분기 유량이 언제부터 커지는지는 scs가 가리키는 표를 읽는다.
+case s0-loop description="공통 폐루프 정격 정상상태와 10초 유지" end_s=10 dt_s=0.1
 case s1 extends=s0-loop description="S1 강제유량 상실" end_s=3600 flow=flow30 scram_s=0 shutdown=shutdown
-case s1-20s extends=s1 description="S1 20초 유량 감소" flow=flow20
-case s1-core extends=s0 domain=core description="S1 노심 단독 30초" end_s=3600 dt_s=0.1 flow=flow30 scram_s=0 shutdown=shutdown pressure_Pa=6390000 fixed_rccs=true
-case s1-core-20s extends=s1-core description="S1 노심 단독 20초" flow=flow20
-case s1-inertia extends=s0-loop description="순환기 트립과 저유량 스크램" end_s=300 dt_s=0.1 trip_s=1 scram_below_kg_s=125 scram_delay_s=0.5 shutdown=shutdown
+* S1u는 S1과 같은 유량·냉각 조건에서 스크램 실패를 가정한다. 정격출력 350 MW를 유지하며 처음 300초를 비교한다.
+* fuel_limit_K는 GA-A18633의 강제냉각 상실 해석을 참고한 프로젝트 비교 온도(1600 °C)다.
+case s1u extends=s1 description="S1u 비보호 강제유량 상실 (정격출력 유지)" end_s=300 scram_s=-1 scram_below_kg_s=0 fuel_limit_K=1873.15
 case s1b extends=s0-loop description="S1b 증기발생기 격리와 정지냉각 기동" end_s=600 trip_s=0 scram_s=0 shutdown=shutdown isolate_s=10 scs_start_s=300 scs=scs-ramp
 case s2 extends=s0-loop description="S2 가압 전도냉각" end_s=540000 dt_s=0.1 flow=flow30 scram_s=57 shutdown=shutdown-pcc isolate_s=0
-case s-core extends=s0 domain=core description="INL PCC vessel-only fuel peak assessment" end_s=540000 pressure_Pa=6337300 flow=flow60 scram_s=0 shutdown=shutdown-pcc fixed_rccs=false stagnant_volumes=state grid_s=0:60:300:3600 dt_s=0.05:0.5:5:30
-case s-primary extends=s2 description="S-core benchmark vessel in the closed primary circuit" flow=flow60 scram_s=0 grid_s=0:60:300:3600 dt_s=0.05:0.5:5:30
-case s2-reflector-rows extends=s2 description="S2 외측 교체형 반사체 2열·간극" outer_reflector_rows=true
-case s2-barrel-faces extends=s2 description="S2 영구 반사체–배럴 공통 표면" shared_barrel_faces=true reflector_barrel_gap_m=0.0035
-case s2-reflector-combined extends=s2-reflector-rows description="S2 외측 2열과 배럴 공통 표면" shared_barrel_faces=true reflector_barrel_gap_m=0.0035
-case s2-inl-scram extends=s2 description="INL 비교 · 스크램 시점만 변경" scram_s=0
-case s2-inl-flow extends=s2 description="INL 비교 · 유량 감소 시간만 변경" flow=flow60
-case s2-inl-outlet extends=s2 description="INL 비교 · 용기 출구 정압만 적용" fixed_outlet_pressure=true
-case s2-inl-three extends=s2-inl-outlet description="INL 비교 · 세 조건 동시 적용" scram_s=0 flow=flow60
-case s2-20s extends=s2 description="S2 20초 유량 감소" flow=flow20 end_s=540000
-case s2-delayed extends=s2 description="S2 지연 스크램" scram_s=300 end_s=540000
-case s2-fixed-rccs extends=s2 description="S2 고정 경계 RCCS 비교" fixed_rccs=true
-case s2-pressure extends=s1-core description="S2 노심 단독 5 MPa 비교" end_s=360000 dt_s=0.1 scram_s=57 shutdown=shutdown-pcc pressure=pressure-pcc heads=both split_bypass=true parallel_core=true
-case s2-natural extends=s0-loop description="가압 자연순환 검산" end_s=430 dt_s=0.1 trip_s=1 scram_s=1 shutdown=shutdown-pcc
-* S3 조사보고서와 01~03 CSV. SRDC-10은 파단 방출로 압력을 계산한다.
-* 110은 증기발생기 상부 압력방출계통 관통부의 근사 위치이며 Cd=0.8은 보고서의 추정값이다.
-* S3 계열도 220번을 6개 통로로 나눈다. 단일 통로는 연료블록과 반사체를 한 헬륨 셀로 이어 반경 방향 전도를 건너뛴다.
-case s3 extends=s0 domain=loop description="S3 PSID SRDC-10 파단 감압 전도냉각" end_s=540000 grid_s=0:1:30:120:600:3600:36000 dt_s=0.025:0.1:0.5:2:10:60:120 pressure_Pa=6337300 flow=flow20 break=break-dcc break_node=110 break_cd=0.8 break_back_Pa=100000 scram_s=20 shutdown=shutdown-dcc isolate_s=0 sg_model=SG-0 duct_wall=false sg_vessel=false fixed_rccs=true heads=both parallel_core=true split_bypass=true solid_mode=temperature_fluence h451_fluence=3e25 g2020_fluence=2e23 effective_block_conduction=true reflector_barrel_gap_m=0.0035 fuel_limit_K=1873.15 vessel_limit_K=803.15
-case s3-air extends=s3 description="S3 감압 후 전 계통 건조공기 치환 민감도" air_below_Pa=101000
-* R7 II-1a 비교. 노심 단독에 20초 감압과 30초 정지를 지정한다.
-case s3-pressure extends=s1-core-20s description="S3 R7 II-1a 노심 단독 지정 감압" end_s=360000 grid_s=0:30:120:600:3600 dt_s=0.1:0.5:2:10:60 pressure=pressure-dcc scram_s=30 shutdown=shutdown-dcc heads=both parallel_core=true split_bypass=true solid_mode=temperature_fluence h451_fluence=3e25 g2020_fluence=2e23 effective_block_conduction=true reflector_barrel_gap_m=0.0035 fuel_limit_K=1873.15 vessel_limit_K=803.15
-case power-step extends=s0-loop description="출력 계단 입력" power=power-step end_s=600 dt_s=0.1
-case power-linear extends=s0-loop description="출력 선형 이력" power=power-linear end_s=600 dt_s=0.1
-case flow-linear extends=s0-loop description="지정 유량 이력" flow=flow-linear end_s=600 dt_s=0.1
-case power-80 extends=power-linear description="코사인 램프로 정격 출력의 80% 도달" power=power-80
-case power-50 extends=power-linear description="코사인 램프로 정격 출력의 50% 도달" power=power-50
-case power-change extends=power-linear description="10~15초 지정 총출력 감소" power=power-change end_s=300
-case valve-cycle extends=s0-loop description="정지냉각 분기 개폐" end_s=260 dt_s=0.1 scs_start_s=5 scs_stop_s=190 scs=scs-cycle
-case scs-start extends=s1b description="과도 검산용 정지냉각 기동" trip_s=1 scram_s=2 isolate_s=-1 scs_start_s=301 scs=scs-start
-case break-transient extends=s1-inertia description="하부 플레넘 파단 초기 응답" break=break-transient break_node=230 break_cd=0.6 break_back_Pa=101325 relief=false scram_below_kg_s=0 scram_s=2
-case feature-matrix extends=s0-loop-nodal description="다절점 압력용기와 RCCS-1 무외란 20초" end_s=20 fixed_rccs=false heads=both rpv_radial_nodes=4 parallel_core=true sg_model=SG-R sg_retained_profile=true stagnant_volumes=state nodal_pressure=false solid_mode=temperature_fluence h451_fluence=3e25 g2020_fluence=1e23

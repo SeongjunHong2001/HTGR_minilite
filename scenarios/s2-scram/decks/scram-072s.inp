@@ -1,0 +1,150 @@
+* MHTGR-350 minilite — 한 줄에 카드 하나. 단위 SI, 온도 K, 절대압 Pa.
+* 공통 노심은 INL PCC 기준 201/202/203 연료 링과 9개 우회유로를 사용한다.
+* 200/210은 블록 종류별 단면을 재구성하는 입력 템플릿이다. 실제 연료 유로는 fuel_ring 카드로 결정한다.
+* V는 체적 장치의 부피이다. 배관은 A×L, 노심과 SG는 A×셀 길이로 체적을 구한다.
+* z는 셀 경계 고도, 균일 배관의 z0와 dz는 입구 고도와 전체 고도차이다.
+plant     rated                     power_W=350000000 pressure_Pa=6337300 flow_kg_s=156.66 inlet_K=531.75 core_inlet_node=150 pressure_ref_node=230 stagnant_K=531.75 roughness_m=0.0
+
+volume    110                       label=mc_discharge_plenum V=46.25 z=8.2:1.58
+pipe      120                       label=cold_annulus n=4 A=1.122 D=0.454 L=5.52 z0=1.58 dz=0 V_ref=6.193
+volume    130                       label=rv_inlet_mcss V=8.6 A=33.7 L=0.254 z=1.58:0.85 center=0.49
+pipe      140                       label=riser n=5 A=1.2077 D=0.2477 L=12.74 z0=0.85 dz=12.74 V_ref=15.39 ducts=12 width=0.6604
+volume    150                       label=upper_plenum V=92.5 A=33.7 L=2.744 z=13.59:13.4339 center=14.8059
+volume    230                       label=lower_plenum V=15.0 A=27.77 L=0.9005 z=1.9356:1.58 center=1.48535
+pipe      240                       label=hot_duct n=4 A=1.112 D=1.19 L=5.52 z0=1.58 dz=0 V_ref=6.138
+volume    300                       label=sg_inlet_plenum V=44.29 z=1.58:-1.47
+volume    330                       label=sg_outlet_plenum V=70.26 z=-12.02:-12.5 center=-13.36
+pipe      340                       label=sg_annulus_riser n=3 A=2.4921 D=0.4168 L=20.7 z0=-12.5 dz=20.7 V_ref=51.59
+volume    350                       label=mc_inlet_mlsv V=2.6 A=1.039 z=8.2:8.2
+
+* 원본 노심 17셀. 평균·고온 유로의 기둥 수는 표준:RSC 순서다.
+channel   200                       role=average A=1.3308:1.3308:1.3308:1.3308:1.3308:1.3308:1.3308:1.3308:1.3308:1.3308:1.3308:1.3308:1.3308:1.4222:1.4164:1.375:1.3739 D=0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.068:0.067:0.116 share=0.8784848484848485 power=0.98484848 columns=53:12
+channel   210                       role=hot A=0.02096:0.02096:0.02096:0.02096:0.02096:0.02096:0.02096:0.02096:0.02096:0.02096:0.02096:0.02096:0.02096:0.022335:0.02179:0.021154:0.021137 D=0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.0157:0.068:0.067:0.116 share=0.013515151515151515 power=0.01515152 columns=1:0
+channel   220                       role=bypass A=0.41015:0.41015:0.41015:0.41015:0.41015:0.41015:0.41015:0.41015:0.41015:0.41015:0.41015:0.41015:0.41015:0.18165:0.18165:0.18165:0.18165 D=0.00655673498097644:0.00655673498097644:0.00655673498097644:0.00655673498097644:0.00655673498097644:0.00655673498097644:0.00655673498097644:0.00655673498097644:0.00655673498097644:0.00655673498097644:0.00655673498097644:0.00655673498097644:0.00655673498097644:0.00299017267773955:0.00299017267773955:0.00299017267773955:0.00299017267773955 share=0.108 power=0.0 shape=parallel_plates block_share=0.015 rod_boundary_z=3.9181
+* 아래 세 링이 기본 사례에서 헬륨이 연료를 식히는 통로다. 위의 200·210은 이 통로들의 단면적과 둘레를 만드는 원자료다.
+* OECD/NEA MHTGR-350 loading, inner to outer. Columns = standard:RSC.
+* INL/EXT-10-19803 section 8.1.1: uniform radial power per gross fuel-block volume.
+fuel_ring 201                       role=inner columns=6:12 relative_density=1
+fuel_ring 202                       role=middle columns=24:0 relative_density=1
+fuel_ring 203                       role=outer columns=24:0 relative_density=1
+* 공통 폐루프의 노드 220 세분. 각 카드의 A와 P는 상부:하부 유로 면적과 젖은 둘레이다.
+bypass_path fuel_gap                A=0.04115889570552147:0.04115889570552147 P=82.31779141104295:82.31779141104295 shape=parallel_plates wall=fuel fuel_ring=middle
+bypass_path inner_gap               A=0.01184877300613497:0.01184877300613497 P=23.69754601226994:23.69754601226994 shape=parallel_plates wall=inner_reflector
+bypass_path outer_gap               A=0.04864233128834356:0.04864233128834356 P=97.28466257668713:97.28466257668713 shape=parallel_plates wall=outer_reflector
+bypass_path inner_rods              A=0.04864:0.00294 P=1.9152:0.4712 wall=inner_reflector
+bypass_path inner_cooling           holes=96 diameter_m=0.01336594 wall=inner_reflector
+bypass_path outer_rods              A=0.19456:0.01176 P=7.6608:1.8848 wall=outer_reflector
+bypass_path barrel_gap              A=0.0653:0.0653 P=37.34:37.34 shape=parallel_plates wall=barrel_gap
+pipe      310                       label=fsh n=1 A=6.6622 D=0.05766 z=-1.47:-4.16
+pipe      320                       label=ees n=8 A=6.6622 D=0.05766 z=-4.16:-5.1425:-6.125:-7.1075:-8.09:-9.0725:-10.055:-11.0375:-12.02
+
+* 정체 헬륨과 SCS. SCHE 수력직경·고도는 기존 문헌 추정값을 사용한다.
+stagnant  barrel_rpv_gap            V=19.6 vol=150
+stagnant  uptps_upper_space         V=22.9 vol=150
+pipe      400                       label=sche_shell n=8 A=1.64 D=0.025 L=4.0 z0=0.73535 dz=-4.0
+
+* 접합부. 순환기 100번과 SCS 410·420번은 체적 없는 장치이다.
+pump      J01                       from=100 to=110 heat_W=3100000 tau=4 omega_rad_s=649.26 rotor_J=95 head_curve=1.45:0.10:0.55 torque_curve=0.40:1.20:-0.60
+device    350                       kind=check A=1.039 K_open=0 K_throttle=2.044063431952663 leak=0.05337605126836238 crack_Pa=0 full_Pa=500 open_s=5 close_s=5 open_loss_section=mc_inlet
+device    410                       kind=circulator flow_kg_s=11.6 heat_W=149000
+device    420                       kind=isolation A=0.40 K_open=0.8 K_throttle=0.8 leak=0.00894427190999916 open_s=5 close_s=5
+junction  J02                       from=110 to=120 K_form=-0.067738
+junction  J03                       from=120 to=130
+junction  J04                       from=130 to=140
+junction  J05                       from=140 to=150 K_form=1.653521
+junction  J06                       from=150 to=200 K_form=14.811113
+junction  J07                       from=150 to=210 K_form=14.811113
+junction  J08                       from=150 to=220
+junction  J09                       from=200 to=230
+junction  J10                       from=210 to=230
+junction  J11                       from=220 to=230
+junction  J12                       from=230 to=240 K_form=4.529361
+junction  J13                       from=240 to=300 K_form=0.484297
+junction  J14                       from=300 to=310 K_form=26.053925
+junction  J15                       from=310 to=320
+junction  J16                       from=320 to=330 K_form=409.195162
+junction  J17                       from=330 to=340 K_form=9.383296
+junction  J18                       from=340 to=350 K_form=4.225278
+junction  J19                       from=350 to=100 route=pump_return
+junction  J20                       from=230 to=400 route=scs_in
+junction  J21                       from=400 to=410 route=scs_back
+junction  J22                       from=410 to=420 route=scs_back
+junction  J23                       from=420 to=130 route=scs_back
+junction  J90                       from=900 to=500 route=secondary
+junction  J91                       from=500 to=910 route=secondary
+
+* 접합부 K_form은 HAMSTER config/calibration/s0_pressure_loss_K.yaml 기준이다.
+* 아래 PSID 정격 구간 압력손실 [Pa] 카드는 등가 루프 운동량에 사용한다.
+loss      mc_outlet_to_core_inlet   ref=120 dp=3400 cells=120:130
+loss      riser                     ref=140 dp=4800 cells=140 shared_scs=true
+loss      core                      ref=200 dp=25800 cells=200:210:220 shared_scs=true
+loss      core_outlet_plenum        ref=230 dp=15800
+loss      hot_duct                  ref=240 dp=4800 cells=240
+loss      sg_inlet_plenum           ref=310 dp=2100
+loss      sg_bundle                 ref=320 dp=20000 cells=310:320
+loss      sg_outlet                 ref=340 dp=3400
+loss      mc_inlet                  ref=350 dp=2000 cells=340:350
+
+* 노심 형상과 열구조. 반사체 카드의 share는 우회 열교환 면적의 상대 몫이다.
+core      primary                   open_nodes=130:140:150:200:210:220:230 riser=140 z=13.4339:13.0374:12.2445:11.848:11.055:10.262:9.469:8.676:7.883:7.09:6.297:5.5041:4.7111:3.9181:3.3233:2.9268:2.5303:1.9356 axial=0.0:0.0:0.0:0.1:0.1:0.1:0.1:0.1:0.1:0.1:0.1:0.1:0.1:0.0:0.0:0.0:0.0 material=alloy_800H:graphite_H451:graphite_H451:fuel_block:fuel_block:fuel_block:fuel_block:fuel_block:fuel_block:fuel_block:fuel_block:fuel_block:fuel_block:graphite_H451:graphite_H451:graphite_2020:graphite_2020 void=0.1868:0.1868:0.1868:0:0:0:0:0:0:0:0:0:0:0.199:0.1941:0.1885:0.1883 hex_area=0.112237 block_pitch=0.36 block_gap=0.001 fuel_ri=0.824 fuel_ro=1.743
+fuel      compact                   rf=0.006225 hole=0.00635 r_large=0.00794 r_small=0.00635 pitch=0.018796 gap=0.0001 holes=210:186 large=102:88 small=6:7
+ring      inner_reflector           ri=0 ro=0.824 material=graphite_H451 share=0.017
+ring      outer_reflector           ri=1.743 ro=2.413 material=graphite_H451 share=0.048
+ring      permanent_reflector       ri=2.413 ro=2.97 material=graphite_2020 share=0.03
+ring      core_barrel               ri=2.973 ro=3.049 material=alloy_800H share=0
+vessel    HS-07                     ri=3.275 ro=3.408 gap_ri=3.201 gap_ro=3.275
+* R1 RPV 측벽은 z 0–17.456 m 전체가 RCCS로 복사한다 (Table I.10). HS-07은 riser 구간만 덮으므로
+* 라이저 위·아래의 강재는 별도 측벽 노드로 질량과 방열면을 계산한다. 내면 막계수는 HS-10·HS-09 값이다.
+* 공통 플랜트: R1 그림 I.9–10, PSID §4.4.4.1.2.3. 플레넘과 겹치는 높이만
+* 고온 금속 슈라우드 → 단열재 → 헬륨 간극 → 측벽으로 연결한다. 층 두께는 HS-10 등가값.
+wall      HS-07_upper               shape=cylinder inner=150 ri=3.275 L=3.8663 h_inner=100.0 radiation=rccs rpv=true shield_layers=HS-10.2:HS-10.1
+layer     HS-07_upper.1             wall=HS-07_upper material=pressure_vessel L=0.133 n=1
+wall      HS-07_lower               shape=cylinder inner=130 ri=3.275 L=0.85 h_inner=140.0 radiation=rccs rpv=true
+layer     HS-07_lower.1             wall=HS-07_lower material=pressure_vessel L=0.133 n=1
+rccs      cavity                    node=930 ambient_K=294.15 fixed_K=303.15 radius=4.633 emissivity=0.8 panel_J_K=46268398.26839827 chimney_H=39.51 air_A=2.291 air_D=0.0707 air_L=19.2 air_K=9.83 panel_A=2491
+wall      HS-09_floor               shape=slab inner=230 outer=130 h_inner=140.0 h_outer=100.0 A=27.77
+layer     HS-09_floor.1             wall=HS-09_floor material=ceramic_tile L=0.05 n=2
+layer     HS-09_floor.2             wall=HS-09_floor material=alloy_800H L=0.05 n=2
+wall      HS-09_lower_head          shape=slab inner=130 h_inner=140.0 A=67.4 radiation=rccs emissivity=0.85 panel_view_factor=1.0
+layer     HS-09_lower_head.1        wall=HS-09_lower_head material=pressure_vessel L=0.133 n=3
+* 공통 기기에서 플레넘이 보는 첫 층은 금속이다. 단열재와 상부 헤드 사이
+* 등가 간극 깊이는 기존 UPTPS 상부 공간의 체적을 헤드 면적으로 나눈 값이다.
+wall      HS-10                     shape=slab inner=150 h_inner=100.0 radiation=rccs emissivity=0.8 A=33.69 plenum_layers=HS-10.2:HS-10.1:HS-10.3 backing_volume=uptps_upper_space
+layer     HS-10.1                   wall=HS-10 material=thermal_insulation L=0.1 n=2
+layer     HS-10.2                   wall=HS-10 material=alloy_800H L=0.02 n=1
+layer     HS-10.3                   wall=HS-10 material=pressure_vessel L=0.133 n=2
+wall      HS-11                     shape=cylinder inner=240 outer=120 reverse=true ri=0.597 L=5.52
+layer     HS-11.1                   wall=HS-11 material=thermal_insulation L=0.076 n=3
+layer     HS-11.2                   wall=HS-11 material=alloy_800H L=0.013 n=1
+wall      HS-13                     shape=cylinder inner=340 ri=2.0075 L=20.7
+layer     HS-13.1                   wall=HS-13 material=pressure_vessel L=0.0826 n=3
+
+* 열제거와 파단. EES의 Alloy 800H 및 잔류수 열용량은 등가값이다.
+sg        primary                   nodes=310:320 inlet=300 area=396.883:452.89:452.89:452.89:452.89:452.89:452.89:452.89:452.89 tube_D=0.022225 tube_wall=0.003302 water_order=8:7:6:5:4:3:2:1:0 water_length=18.532:18.532:18.532:18.532:18.532:18.532:18.532:18.532:16.241 ees_material=alloy_800H water_J_K=18418649.1 sink_K=466.15 outlet_K=528.15 initial_U_W_m2K=421.5 flow_floor=0.02 flow_exponent=0.63 wall_J_K=4786838:5462343:5462343:5462343:5462343:5462343:5462343:5462343:5462343 retained_mass_kg=143.0328:143.0328:143.0328:946.4961:946.4961:946.4961:946.4961:946.4961:946.4961 retained_cv=2521:2521:2521:3053:3053:3053:3053:3053:3053
+scs       cooler                    node=400 tubes=43 tube_D=0.0222 tube_length=46.3 water_K=316.15 water_kg_s=29.2 water_cp=4180.0 UA_W_K=87810.34222097919 he_flow_kg_s=11.6 flow_exponent=0.60
+release   primary                   node=110 cd=0.8 back_Pa=100000 open_Pa=7180000 close_Pa=6100000 rated_kg_s=11.3 ref_K=528.15 relief_back_Pa=101325
+
+* 출력과 유량은 정격 대비 비율, 압력·방출 면적·SCS는 절대값.
+* 예를 들어 유량표에서 0.9는 정격의 90%이고 scs-ramp의 11.7은 정지냉각 유량 11.7 kg/s이다.
+* shutdown 표의 시간 원점은 각 케이스의 스크램 신호이다.
+signal shutdown t_s=0:10:100:3600:18000:36000:72000:108000:864000:8640000:100984320 values=1:0.065:0.038:0.015:0.0085:0.0077:0.0066:0.0056:0.0037:0.00097:0.00004
+* PCC 기본 이력은 스크램 후 3초까지 6.5%로 감소하고, 10시간까지 PSID를 따른 뒤 26시간부터 INL 비교용 추정 곡선에 연결된다.
+signal shutdown-pcc t_s=0.0:3.0:10.0:100.0:3600.0:18000.0:36000.0:93600.0:129600.0:151200.0:216000.0:277200.0:302400.0:324000.0:432000.0:540000.0:597600.0:864000.0:8640000.0:100984320.0 values=1.0:0.065:0.065:0.038:0.015:0.0085:0.0077:0.004974771428571429:0.004502228571428572:0.004294914285714286:0.0038351428571428573:0.003525:0.003423857142857143:0.0033428571428571426:0.0030109142857142855:0.0027607714285714288:0.0026506:0.0024628363338263615:0.0006456624983274515:2.662525766298769e-05 mode=loglog
+signal flow30 t_s=0:30 values=1:0
+signal scs-ramp t_s=0:310:450 values=0:0:11.7
+
+* model primary는 모든 운전·사고에서 사용할 장치, 연료 링, 재료, 열이 빠져나가는 경로를 한 번 정한다.
+* case는 이 플랜트에서 어느 장치에 언제 어떤 일이 생기는지 적는다. extends는 이전 사례의 사건을 이어받는다.
+* end_s는 관찰 종료 시각(초), dt_s는 한 번의 계산으로 진행하는 시간(초)이다.
+* 이 덱의 모든 사례는 기본 0.1초 고정 간격이다. 실행한 계산의 실제 간격은 각 결과 폴더의 summary.json에서 확인한다.
+model primary domain=loop fuel_rings=true split_bypass=true resolved_bypass_geometry=true parallel_core=true shared_barrel_faces=true outer_reflector_rows=true axial_peak_mean=1.2 permanent_radial_nodes=1 rpv_axial_joints=true heads=both plenum_shield=true he_enclosure_convection=true cavity_enclosure_convection=true plenum_floor_convection=true rated_bypass_at_core_dp=true local_barrel_film=true barrel_gap_faces=true asymmetric_barrel_film=true scs_installed=true check_valve=true relief=true sg_model=SG-R sg_retained_profile=true duct_wall=true sg_vessel=true fixed_rccs=false stagnant_volumes=state pressure_Pa=6337300
+* 모든 사고는 같은 정격 플랜트에서 시작한다. SCS는 기동 명령을 받을 때까지 대기한다.
+* trip_s는 주순환기 구동 정지, scram_s는 원자로 정지, isolate_s는 증기발생기 격리 시각이다.
+* scs_start_s는 정지냉각 기동 명령 시각이다. 실제 분기 유량이 언제부터 커지는지는 scs가 가리키는 표를 읽는다.
+case s0-loop description="공통 폐루프 정격 정상상태와 10초 유지" end_s=10 dt_s=0.1
+case s1 extends=s0-loop description="S1 강제유량 상실" end_s=3600 flow=flow30 scram_s=0 shutdown=shutdown
+* S1u는 S1과 같은 유량·냉각 조건에서 스크램 실패를 가정한다. 정격출력 350 MW를 유지하며 처음 300초를 비교한다.
+* fuel_limit_K는 GA-A18633의 강제냉각 상실 해석을 참고한 프로젝트 비교 온도(1600 °C)다.
+case s1u extends=s1 description="S1u 비보호 강제유량 상실 (정격출력 유지)" end_s=300 scram_s=-1 scram_below_kg_s=0 fuel_limit_K=1873.15
+case s1b extends=s0-loop description="S1b 증기발생기 격리와 정지냉각 기동" end_s=600 trip_s=0 scram_s=0 shutdown=shutdown isolate_s=10 scs_start_s=300 scs=scs-ramp
+case s2 extends=s0-loop description="S2 가압 전도냉각" end_s=540000 dt_s=0.1 flow=flow30 scram_s=72 shutdown=shutdown-pcc isolate_s=0

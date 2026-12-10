@@ -43,6 +43,7 @@ def read_history(path, *, include_flags=False):
 
 
 def read_temperatures(directory, time):
+    # 같은 줄 번호끼리 연결하려면 CSV와 셀 온도 파일이 같은 시각을 가리켜야 한다.
     path = directory / "cell_history.npz"
     if path.exists():
         with np.load(path) as data:
@@ -67,6 +68,7 @@ def sampled_system_history(directory, frames):
     if archive.is_file():
         with np.load(archive) as data:
             recorded, names = data["time_s"], data["names"].tolist()
+        # 화면에는 저장된 시점 중 일부만 표시한다. 짧은 피크가 그림에서 빠질 수 있으므로 정확한 피크는 summary.json을 본다.
         indices = set(np.linspace(0, len(recorded)-1, min(frames, len(recorded)), dtype=int))
 
     fields = ("time_s", "power_W", "rccs_W", "fuel_center_K", "vessel_K", "pressure_Pa")

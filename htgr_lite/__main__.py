@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from .minilite.deck import DEFAULT_DECK, Deck, grid_index, number
+from .minilite.deck import DEFAULT_DECK, EVENT_FIELDS, Deck, grid_index, number
 from .minilite.sim import Simulation
 
 
@@ -28,6 +28,7 @@ def vessel_extension_geometry(sim):
 
 
 def write_geometry(file, sim):
+    # 결과의 셀 이름을 실제 부품과 연결한다. 예를 들어 3D 화면은 여기 저장된 높이로 용기 벽을 그린다.
     geo, loop = sim.geometry, sim.loop
     nodes = {}
     solid_geometry = sim.core.model
@@ -45,6 +46,7 @@ def write_geometry(file, sim):
         devices.extend(("410", "420"))
     data = dict(
         source=str(geo.path.resolve()), model_input_sha256=getattr(sim, "model_input_sha256", None),
+        plant_sha256=sim.plant_sha256, run_kind=sim.run_kind,
         rpv_axial_links={
             part.name: [[sim.state_names[i], sim.state_names[j], float(ua)]
                         for i, j, ua in zip(*part.vessel_joint, strict=True)]
@@ -153,6 +155,7 @@ def run_to_directory(path, sim, end, dt=None, save_interval=None, *, observation
     first = sim.record
     next_save = sim.t
     path.mkdir(parents=True, exist_ok=True)
+    # 한 줄이 한 시각이다. history.csv에는 주요 값, cell_history.npz에는 같은 시각의 모든 셀 온도가 들어간다.
     with TemporaryDirectory(dir=path) as directory:
         temp = Path(directory)
         with (temp / "history.csv").open("w", encoding="utf-8", newline="") as history, \
@@ -185,6 +188,7 @@ def run_to_directory(path, sim, end, dt=None, save_interval=None, *, observation
 
 
 def write_final_state(path, sim, initial, first, last, *, save_interval=None):
+    # temperatures.csv는 시작과 끝의 비교표다. 중간에 얼마나 더 뜨거웠는지는 아래 summary의 peaks에 기록한다.
     with (path / "temperatures.csv").open("w", encoding="utf-8", newline="") as file:
         writer = csv.writer(file)
         writer.writerow(("state", "initial_K", "final_K"))
@@ -195,6 +199,7 @@ def write_final_state(path, sim, initial, first, last, *, save_interval=None):
         write_properties(file, sim, initial, first, last)
     summary = dict(
         case=sim.name, description=sim.case["description"], input=sim.case, solver="minilite-sequential-bdf1",
+        plant_sha256=sim.plant_sha256, run_kind=sim.run_kind,
         duration_s=sim.t, case_duration_s=sim.duration, steps=sim.steps,
         events=sim.events, peaks=sim.peaks, conservation=sim.balances(),
         solid_properties=sim.solid_properties.describe(), coolant_ranges=sim.fluid_ranges,
@@ -207,6 +212,7 @@ def write_final_state(path, sim, initial, first, last, *, save_interval=None):
     temperature_checks = {}
     for output, field in (("fuel_center_K", "fuel_limit_K"), ("vessel_K", "vessel_limit_K")):
         if field in sim.case:
+            # 입력의 비교 온도에서 계산된 최고온도를 뺀다. 예를 들어 -14 K이면 기준을 14 °C 넘었다.
             limit = number(sim.case, field, strict=True)
             peak = sim.peaks[output]
             temperature_checks[output] = dict(peak_K=peak["value"], peak_time_s=peak["time_s"],
@@ -230,6 +236,8 @@ def ring_observations(sim):
         k = core.props.conductivity("fuel_compact", f)
         center = f + q / (8 * np.pi * k * col.N_f * col.dz[col.fuel])
         i = int(np.argmax(center))
+        # 각 연료 링에서 이 시각에 가장 뜨거운 높이를 골라, 그곳의 온도와 발열·방열을 함께 기록한다.
+        # 다음 시각에는 가장 뜨거운 위치(level)가 바뀔 수 있다. 표에서 층 번호는 1부터 센다.
         result[col.label + "_center_C"] = float(center[i] - 273.15)
         result[col.label + "_level"] = int(np.flatnonzero(col.fuel)[i] + 1)
         result[col.label + "_fuel_to_block_W"] = float(q[i])
@@ -245,7 +253,9 @@ def main(argv=None):
     parser.add_argument("--split-central-reflector", action="store_true", help="use the split central reflector in S-core")
     parser.add_argument("--decay", choices=("inl-proxy", "extrapolated-decay", "deck"),
                         help="S-core shutdown power: nominal, low extrapolation, or PSID")
-    parser.add_argument("--list", action="store_true", help="list valid case names")
+    listing = parser.add_mutually_exclusive_group()
+    listing.add_argument("--list", action="store_true", help="list scenarios on the common plant")
+    listing.add_argument("--list-checks", action="store_true", help="list model check definitions in a supplied deck")
     parser.add_argument("--inspect", action="store_true", help="show active equipment and rated conditions")
     parser.add_argument("--end", type=float, help="end time in seconds")
     parser.add_argument("--dt", type=float, help="set the time step in seconds for the whole run")
@@ -253,35 +263,44 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, help="output root (default: outputs)")
     args = parser.parse_args(argv)
     try:
-        if args.list:
-            deck = Deck(args.deck or DEFAULT_DECK)
-            for name, fields in deck.cards["case"].items():
+        deck = Deck(args.deck or DEFAULT_DECK)
+        if args.list or args.list_checks:
+            # 목록을 볼 때는 입력에 등록된 이름만 읽는다. 정상상태나 사고 계산은 시작하지 않는다.
+            for name, fields in deck.cards["check" if args.list_checks else "case"].items():
                 print(f"{name:20} {fields['description']}")
             return 0
-        is_core_assessment = args.case.lower() == "s-core"
-        is_primary = args.case.lower() == "s-primary"
+        case_name = args.case.lower()
+        if case_name in deck.cards["check"]:
+            raise ValueError(f"Calculation is disabled for model check {case_name!r}")
+        if case_name not in deck.cards["case"]:
+            raise ValueError(f"Unknown scenario {case_name!r}. Available: {', '.join(deck.cards['case'])}")
+        is_core_assessment = case_name == "s-core"
+        is_primary = case_name == "s-primary"
         if is_core_assessment:
-            from .benchmark import s_core_assessment, s_core_deck
+            from .benchmark import s_core_assessment
             decay = args.decay or "inl-proxy"
-            deck = Deck(args.deck or DEFAULT_DECK)
-            if "s-core" in deck.cards["case"]:
-                card = deck.cards["case"]["s-core"]
-                if decay != "inl-proxy":
-                    card["shutdown"] = {"deck": "shutdown-pcc-psid", "extrapolated-decay": "shutdown-pcc-low"}[decay]
-                if args.split_central_reflector:
-                    card["split_central_reflector"] = True
-            elif "pcc-42-24" in deck.cards["case"]:
-                deck = s_core_deck(decay, deck.path, split_central_reflector=args.split_central_reflector)
-            sim = Simulation(deck, "s-core")
+            card = deck.cards["case"][case_name]
+            if decay != "inl-proxy":
+                card["shutdown"] = {"deck": "shutdown-pcc-psid", "extrapolated-decay": "shutdown-pcc-low"}[decay]
+            if args.split_central_reflector:
+                card["split_central_reflector"] = True
+            sim = Simulation(deck, case_name)
         else:
             if args.split_central_reflector:
                 parser.error("--split-central-reflector is specific to S-core")
             if args.decay:
                 parser.error("--decay is specific to S-core")
-            sim = Simulation(Deck(args.deck or DEFAULT_DECK), args.case.lower())
+            sim = Simulation(deck, case_name)
         if args.inspect:
             print(f"{sim.name}: {sim.case['description']}")
             print(f"Input deck: {sim.geometry.path.resolve()}")
+            if deck.cards["model"]:
+                model_name, = deck.cards["model"]
+                events = ", ".join(f"{key}={sim.case[key]}" for key in sorted(EVENT_FIELDS & sim.case.keys()))
+                print(f"Plant: {model_name} (operating scenario)")
+                print(f"Equipment events: {events or 'none'}")
+                print(f"Fuel paths: {', '.join(sim.geometry.fuel_channels.values())}")
+                print(f"SCS installed: {sim.scs_cooler is not None}, main check valve: {sim.check_valve}, relief valve: {sim.use_relief}")
             for name, cells in sim.loop.cells.items():
                 print(f"  {name:20} {len(cells):2} cells, {sim.loop.volume[cells].sum():9.4f} m3")
             print(f"Gas cells: {len(sim.loop.names)}, solid/secondary cells: {len(sim.solid_materials)}")
@@ -302,6 +321,7 @@ def main(argv=None):
             return 0
         default_output = Path(__file__).resolve().parent / "outputs"
         output = ((args.output or default_output) / sim.name).resolve()
+        # 두 벤치마크의 기본 CSV는 10분마다 저장하지만, 최고온도와 도달 시각은 그 사이 계산 스텝까지 포함한다.
         save_interval = 600. if (is_core_assessment or is_primary) and args.save_interval is None else args.save_interval
         summary = run_to_directory(output, sim, sim.duration if args.end is None else args.end,
                                    args.dt, save_interval, observations=ring_observations if sim.case.get("fuel_rings") else None)

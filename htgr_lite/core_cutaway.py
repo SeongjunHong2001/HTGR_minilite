@@ -184,6 +184,7 @@ def mesh(cells, cell_shape, temperatures, indices, *, decimals=3):
 
 
 def power_mesh(geometry, total_power, indices):
+    # 색은 해당 연료 셀에서 발생하는 열출력(MW)이다. 온도 그림과 달리 전체 노심 출력에 그 셀의 몫을 곱해 그린다.
     bounds = geometry.get("core_fuel_ring_radii_m")
     if not bounds:
         raise ValueError("The power cutaway requires results with resolved radial fuel rings")
