@@ -1,0 +1,19 @@
+[scenario]
+name = s1b
+description = S1b 증기발생기 격리와 정지냉각 기동
+end_s = 3600         # 종료 시각 (초, 1시간)
+dt_s = 0.1           # 계산 간격 (초)
+
+[events]
+trip_s = 0           # 주순환기 정지 (초)
+scram_s = 0          # 스크램 (초)
+shutdown = shutdown  # 스크램 이후의 출력 이력
+isolate_s = 10       # 증기발생기 격리 (초)
+scs_start_s = 300    # 정지냉각 기동 명령 (초)
+scs = scs-ramp       # 아래의 정지냉각 유량 이력 적용
+
+[signal scs-ramp]
+# 계산 시작 후 시각(초) = 정지냉각 유량(kg/s)
+0   = 0
+310 = 0
+450 = 11.7
