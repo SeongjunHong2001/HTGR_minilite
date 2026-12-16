@@ -1,0 +1,10 @@
+[scenario]
+name = s1
+description = S1 강제유량 상실
+end_s = 3600         # 종료 시각 (초)
+dt_s = 0.1           # 계산 간격 (초)
+
+[events]
+flow = flow30        # 주유량이 30초 동안 정격에서 0으로 감소
+scram_s = 0          # 스크램 (초)
+shutdown = shutdown  # 스크램 이후의 출력 이력
